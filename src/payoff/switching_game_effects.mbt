@@ -1350,6 +1350,36 @@ fn with_status_set(
     opp_disguise_busted: state.opp_disguise_busted.copy(),
     my_flinched: state.my_flinched,
     opp_flinched: state.opp_flinched,
+    my_confusion: state.my_confusion,
+    opp_confusion: state.opp_confusion,
+    my_attract: state.my_attract,
+    opp_attract: state.opp_attract,
+    my_bind: state.my_bind,
+    opp_bind: state.opp_bind,
+    my_choice: state.my_choice,
+    opp_choice: state.opp_choice,
+    my_two_turn: state.my_two_turn,
+    opp_two_turn: state.opp_two_turn,
+    my_stall: state.my_stall,
+    opp_stall: state.opp_stall,
+    my_protect: state.my_protect,
+    opp_protect: state.opp_protect,
+    my_reflect: state.my_reflect,
+    opp_reflect: state.opp_reflect,
+    my_light: state.my_light,
+    opp_light: state.opp_light,
+    my_aurora: state.my_aurora,
+    opp_aurora: state.opp_aurora,
+    my_stealth: state.my_stealth,
+    opp_stealth: state.opp_stealth,
+    my_spikes: state.my_spikes,
+    opp_spikes: state.opp_spikes,
+    my_toxic: state.my_toxic,
+    opp_toxic: state.opp_toxic,
+    my_web: state.my_web,
+    opp_web: state.opp_web,
+    my_perish: state.my_perish,
+    opp_perish: state.opp_perish,
     my_fresh: state.my_fresh,
     opp_fresh: state.opp_fresh,
     my_moves_used: state.my_moves_used.copy(),
@@ -1366,6 +1396,8 @@ fn with_status_set(
     field_turns_left: state.field_turns_left,
     my_flash_fire: state.my_flash_fire.copy(),
     opp_flash_fire: state.opp_flash_fire.copy(),
+    my_traced: state.my_traced.copy(),
+    opp_traced: state.opp_traced.copy(),
     turn: state.turn,
   }
 }
@@ -1556,6 +1588,8 @@ pub fn apply_eot(
   my_team : Array[Combatant],
   opp_team : Array[Combatant],
 ) -> SwitchingGameState {
+  // キーのみ / ラムのみ。こんらんしていないときは同じ state。
+  let state = cure_confusion_berries(state, my_team, opp_team)
   let my_hps = state.my_hps.copy()
   let opp_hps = state.opp_hps.copy()
   let my_status = state.my_status.copy()
@@ -1753,6 +1787,34 @@ pub fn apply_eot(
   opp_hps[state.opp_active] = opp_hp_new
   opp_status[state.opp_active] = opp_st_new
 
+  // === Step 4-bis: バインド ===
+  // 状態異常 slip の後、ねがいごとの前。両方 0 のときは HP 配列を書かない。
+  // 分母は slip と同じ `status_slip_max_hp`。特性はメガ後。MC は書き戻し後の raw。
+  // 自分側を先に処理し、そのダメージで付与元が倒れたら相手側は解除だけする。
+  let (my_bind_next, opp_bind_next) = if state.my_bind <= 0 && state.opp_bind <= 0 {
+    (0, 0)
+  } else {
+    let my_mega = state.my_active < state.my_megaed.length() &&
+      state.my_megaed[state.my_active]
+    let opp_mega = state.opp_active < state.opp_megaed.length() &&
+      state.opp_megaed[state.opp_active]
+    let (hp_m, hp_o, b_m, b_o) = apply_bind_eot_pair(
+      state.my_bind,
+      state.opp_bind,
+      my_hps[state.my_active],
+      opp_hps[state.opp_active],
+      status_slip_max_hp(my_team[state.my_active]),
+      status_slip_max_hp(opp_team[state.opp_active]),
+      effective_combatant(my_team[state.my_active], my_mega).ability,
+      effective_combatant(opp_team[state.opp_active], opp_mega).ability,
+      my_team[state.my_active].item,
+      opp_team[state.opp_active].item,
+    )
+    my_hps[state.my_active] = hp_m
+    opp_hps[state.opp_active] = hp_o
+    (b_m, b_o)
+  }
+
   // === Step 5: ねがいごと (Wish) tick + activate (atomic single block) ===
   // wish_turns は per-side の scalar (Int)。pkdx は single battle で各サイド
   // 常に 1 active のため、サイド毎に 1 値で表現する (= 長さ 1 の per-active-
@@ -1798,6 +1860,36 @@ pub fn apply_eot(
     opp_wish_turns_new = -1
   }
 
+  // ほろびのうた。両方 0 のときは HP を書かない。ねがいごとのあと、天候カウンタの前。
+  let (my_perish_next, opp_perish_next) = if state.my_perish <= 0 &&
+    state.opp_perish <= 0 {
+    (0, 0)
+  } else {
+    let my_i = state.my_active
+    let opp_i = state.opp_active
+    let (hp_m, hp_o, c_m, c_o) = apply_perish_eot_pair(
+      state.my_perish,
+      state.opp_perish,
+      my_hps[my_i],
+      opp_hps[opp_i],
+      my_team[my_i],
+      opp_team[opp_i],
+      slot_flag(state.my_megaed, my_i),
+      slot_flag(state.opp_megaed, opp_i),
+      state.my_ranks,
+      state.opp_ranks,
+      is_paralyzed(my_status[my_i]),
+      is_paralyzed(opp_status[opp_i]),
+      slot_flag(state.my_item_consumed, my_i),
+      slot_flag(state.opp_item_consumed, opp_i),
+      perish_other_alive(my_hps, my_i),
+      perish_other_alive(opp_hps, opp_i),
+    )
+    my_hps[my_i] = hp_m
+    opp_hps[opp_i] = hp_o
+    (c_m, c_o)
+  }
+
   // === Step 6: 天候カウンタ tick ===
   // `weather_turns_left > 0` ならデクリメント、`0` になった瞬間に
   // `Weather::None` へリセット。`weather == None` 状態では既に `turns_left=0`
@@ -1834,6 +1926,13 @@ pub fn apply_eot(
   } else {
     (state.field, 0)
   }
+  // 壁のカウントは天候・フィールドの後。0 のときは tick_screen が 0 を返す。
+  let my_reflect_next = tick_screen(state.my_reflect)
+  let opp_reflect_next = tick_screen(state.opp_reflect)
+  let my_light_next = tick_screen(state.my_light)
+  let opp_light_next = tick_screen(state.opp_light)
+  let my_aurora_next = tick_screen(state.my_aurora)
+  let opp_aurora_next = tick_screen(state.opp_aurora)
   // しろいハーブ: 残り HP 処理 (Showdown onResidual)。EOT はランクを変えないので、
   // 実到達では no-op。判定点の対応を残すために両 active で呼ぶ (held_item_stat_reset.mbt)。
   let my_ranks = state.my_ranks.copy()
@@ -1865,6 +1964,36 @@ pub fn apply_eot(
     opp_disguise_busted: state.opp_disguise_busted.copy(),
     my_flinched: state.my_flinched,
     opp_flinched: state.opp_flinched,
+    my_confusion: state.my_confusion,
+    opp_confusion: state.opp_confusion,
+    my_attract: state.my_attract,
+    opp_attract: state.opp_attract,
+    my_bind: my_bind_next,
+    opp_bind: opp_bind_next,
+    my_choice: state.my_choice,
+    opp_choice: state.opp_choice,
+    my_two_turn: state.my_two_turn,
+    opp_two_turn: state.opp_two_turn,
+    my_stall: state.my_stall,
+    opp_stall: state.opp_stall,
+    my_protect: state.my_protect,
+    opp_protect: state.opp_protect,
+    my_reflect: my_reflect_next,
+    opp_reflect: opp_reflect_next,
+    my_light: my_light_next,
+    opp_light: opp_light_next,
+    my_aurora: my_aurora_next,
+    opp_aurora: opp_aurora_next,
+    my_stealth: state.my_stealth,
+    opp_stealth: state.opp_stealth,
+    my_spikes: state.my_spikes,
+    opp_spikes: state.opp_spikes,
+    my_toxic: state.my_toxic,
+    opp_toxic: state.opp_toxic,
+    my_web: state.my_web,
+    opp_web: state.opp_web,
+    my_perish: my_perish_next,
+    opp_perish: opp_perish_next,
     my_fresh: state.my_fresh,
     opp_fresh: state.opp_fresh,
     my_moves_used: state.my_moves_used.copy(),
@@ -1886,6 +2015,8 @@ pub fn apply_eot(
     field_turns_left: next_field_turns,
     my_flash_fire: state.my_flash_fire.copy(),
     opp_flash_fire: state.opp_flash_fire.copy(),
+    my_traced: state.my_traced.copy(),
+    opp_traced: state.opp_traced.copy(),
     turn: state.turn,
   }
 }
@@ -2061,7 +2192,7 @@ pub fn reset_toxic_counter_on_switch(
 /// `max_hp` は payoff の HP プール上限（`pokemon.hp`。初期 HP・terminal ratio・
 /// きあいのタスキの満タン判定と同じ）。メガは HP を変えない。`effective_hp`
 /// （Lv50 実数値）は初期 HP より大きく、満タン交代でも回復して比率が 1 を
-/// 超えるため使わない。DP は mega 後実効特性、MC は mega 未モデルで raw ability。
+/// 超えるため使わない。DP は mega 後実効特性、MC は書き戻し後の raw ability。
 pub fn apply_regenerator_on_switch_out(
   ability : String,
   hps : Array[Int],

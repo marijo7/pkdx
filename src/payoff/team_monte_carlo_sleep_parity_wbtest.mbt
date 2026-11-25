@@ -42,6 +42,7 @@ fn slm_move(
     weather_set: None,
     field_set: None,
     flinch_chance: 0,
+    confusion_chance: 0,
   }
 }
 
@@ -82,6 +83,7 @@ fn slm_cmb(pokemon : @model.Pokemon, moves : Array[@model.Move]) -> Combatant {
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
   }
 }
 

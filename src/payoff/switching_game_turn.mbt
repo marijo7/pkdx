@@ -21,14 +21,23 @@ fn move_turn_sign(
   opp_mega : Bool,
   opp_para : Bool,
   opp_hp : Int,
+  me_item_consumed? : Bool = false,
+  opp_item_consumed? : Bool = false,
 ) -> Int {
   let me_eff = effective_combatant(me, me_mega)
   let opp_eff = effective_combatant(opp, opp_mega)
   let base_me = effective_speed(me_eff.pokemon.spe, me_ranks[4])
   let base_opp = effective_speed(opp_eff.pokemon.spe, opp_ranks[4])
+  // ランク → スカーフ → まひ。スカーフ以外は base そのもの。
+  let scarf_me = speed_after_choice_scarf(base_me, me_eff.item, me_item_consumed)
+  let scarf_opp = speed_after_choice_scarf(
+    base_opp,
+    opp_eff.item,
+    opp_item_consumed,
+  )
   // まひは最終素早さを 1/2 (gen7+ ルール)。ランク補正と重複して反映。
-  let eff_me = if me_para { base_me / 2 } else { base_me }
-  let eff_opp = if opp_para { base_opp / 2 } else { base_opp }
+  let eff_me = if me_para { scarf_me / 2 } else { scarf_me }
+  let eff_opp = if opp_para { scarf_opp / 2 } else { scarf_opp }
   turn_order_sign(
     me_eff,
     effective_priority(me_eff.ability, mv_me, me_hp, me_eff.pokemon.hp),
@@ -213,7 +222,9 @@ fn attempt_roll_deferred(
   opp_team : Array[Combatant],
 ) -> Bool {
   freeze_roll_deferred(state, is_me, action, team, opp_action, opp_team) ||
-  flinch_roll_deferred(state, is_me, action, team, opp_action, opp_team)
+  flinch_roll_deferred(state, is_me, action, team, opp_action, opp_team) ||
+  confusion_roll_deferred(state, is_me, action, team, opp_action, opp_team) ||
+  attract_roll_deferred(state, is_me, action, team, opp_action, opp_team)
 }
 
 ///|
@@ -277,7 +288,7 @@ fn ws_with_status(
 ///   更新する。外れた枝は崩れ技 / てっていこうせん の自傷を行動者に適用する (`with_miss_self_loss`)。
 /// `pre_state` は命中判定の基準 (ターン頭の状態。`attempt_accuracy` と同じ)。
 fn resolve_pending_attempt(
-  ws : TurnWorkspace,
+  ws_in : TurnWorkspace,
   is_me : Bool,
   mv : @model.Move,
   mv_idx : Int,
@@ -289,25 +300,13 @@ fn resolve_pending_attempt(
   dmg_cache : DamageCache,
   foe_move : @model.Move?,
 ) -> Array[(Double, SwitchingGameState)] {
+  // フラグが 0 のときは同じ workspace。ひんしの付与元だけ 0 にする。
+  let ws = scrub_attract_workspace(ws_in)
   let slot = if is_me { ws.my_active } else { ws.opp_active }
   let user_team = if is_me { my_team } else { opp_team }
   let status_now = if is_me { ws.my_status[slot] } else { ws.opp_status[slot] }
   let flinched = if is_me { ws.my_flinched } else { ws.opp_flinched }
   let thaws = freeze_move_thaws_user(pre_state, is_me, user_team, UseMove(mv_idx))
-  // `pre_state` はターン頭で、このターンのメガフラグはまだ無い。`mega_now` /
-  // `def_mega_now` がメガ後の実効特性・タイプ (Protean 解除込み) を渡す。
-  // 行動は UseMove に正規化済みなので、トリガは引数側にある。
-  let acc = if is_me {
-    attempt_accuracy(
-      pre_state, UseMove(mv_idx), true, my_team, opp_team,
-      attacker_mega_trigger=mega_now, defender_mega_trigger=def_mega_now,
-    )
-  } else {
-    attempt_accuracy(
-      pre_state, UseMove(mv_idx), false, opp_team, my_team,
-      attacker_mega_trigger=mega_now, defender_mega_trigger=def_mega_now,
-    )
-  }
   let result : Array[(Double, SwitchingGameState)] = []
   if flinched {
     // ひるみ成立: 行動しない (命中判定なし)。眠り / 凍結の継続はひるみより先に効く。
@@ -330,6 +329,61 @@ fn resolve_pending_attempt(
     }
     return result
   }
+  // メロメロはひるみの後、まひ / こんらんの前。フラグが無い、または確定で眠っている
+  // ときは下の既存ループのまま (加算順を変えない)。
+  if attract_live_ws(ws, is_me) && !confusion_held_through_sleep(status_now) {
+    return resolve_while_attracted(
+      ws, is_me, mv, mv_idx, mega_now, def_mega_now, pre_state, my_team, opp_team,
+      dmg_cache, foe_move,
+    )
+  }
+  resolve_pending_after_flinch(
+    ws, is_me, mv, mv_idx, mega_now, def_mega_now, pre_state, my_team, opp_team,
+    dmg_cache, foe_move,
+  )
+}
+
+///|
+/// ひるみとメロメロのあとの試行。こんらん、それからまひ・命中。
+/// メロメロが無いときの本体。ここは従来のループのまま。
+fn resolve_pending_after_flinch(
+  ws : TurnWorkspace,
+  is_me : Bool,
+  mv : @model.Move,
+  mv_idx : Int,
+  mega_now : Bool,
+  def_mega_now : Bool,
+  pre_state : SwitchingGameState,
+  my_team : Array[Combatant],
+  opp_team : Array[Combatant],
+  dmg_cache : DamageCache,
+  foe_move : @model.Move?,
+) -> Array[(Double, SwitchingGameState)] {
+  let slot = if is_me { ws.my_active } else { ws.opp_active }
+  let user_team = if is_me { my_team } else { opp_team }
+  let status_now = if is_me { ws.my_status[slot] } else { ws.opp_status[slot] }
+  let thaws = freeze_move_thaws_user(pre_state, is_me, user_team, UseMove(mv_idx))
+  let acc = if is_me {
+    attempt_accuracy(
+      pre_state, UseMove(mv_idx), true, my_team, opp_team,
+      attacker_mega_trigger=mega_now, defender_mega_trigger=def_mega_now,
+    )
+  } else {
+    attempt_accuracy(
+      pre_state, UseMove(mv_idx), false, opp_team, my_team,
+      attacker_mega_trigger=mega_now, defender_mega_trigger=def_mega_now,
+    )
+  }
+  let result : Array[(Double, SwitchingGameState)] = []
+  // こんらんはひるみの後、まひの前。カウンタ 0 のときは従来のループのまま。
+  // 確定で眠っている / ねむる途中はカウンタを進めず、同じループに落とす。
+  let ctime = if is_me { ws.my_confusion } else { ws.opp_confusion }
+  if ctime > 0 && !confusion_held_through_sleep(status_now) {
+    return resolve_while_confused(
+      ws, is_me, mv, mv_idx, mega_now, def_mega_now, pre_state, my_team, opp_team,
+      dmg_cache, foe_move,
+    )
+  }
   for o in per_side_attempt(status_now, false, UseMove(mv_idx), acc, thaws_user=thaws) {
     let s_o = ws_to_state(ws_with_status(ws, is_me, slot, o.post_status), bump_turn=false)
     if o.acts {
@@ -348,7 +402,8 @@ fn resolve_pending_attempt(
       } else {
         s_o
       }
-      result.push((o.prob, s_m))
+      // 壊す技の外れ。壁が無いときは同じ state。
+      result.push((o.prob, shatter_defender_state(s_m, is_me, mv)))
     }
   }
   result
@@ -382,6 +437,45 @@ priv struct TurnWorkspace {
   opp_disguise_busted : Array[Bool]
   my_flinched : Bool
   opp_flinched : Bool
+  // SwitchingGameState のこんらんカウンタ。ws round-trip で落とさない。
+  my_confusion : Int
+  opp_confusion : Int
+  // SwitchingGameState のメロメロ。ws round-trip で落とさない。0 / 1。
+  my_attract : Int
+  opp_attract : Int
+  // SwitchingGameState のバインド残ターン。ws round-trip で落とさない。0 は未付与。
+  my_bind : Int
+  opp_bind : Int
+  // こだわりスカーフの技固定。-1 は未固定。ws round-trip で落とさない。
+  my_choice : Int
+  opp_choice : Int
+  // SwitchingGameState の 2ターン技ロック。ws round-trip で落とさない。
+  my_two_turn : Int
+  opp_two_turn : Int
+  // まもる系。ws round-trip で落とさない。0 は未使用。
+  my_stall : Int
+  opp_stall : Int
+  my_protect : Int
+  opp_protect : Int
+  // 壁の残りターン。ws round-trip で落とさない。0 は無し。
+  my_reflect : Int
+  opp_reflect : Int
+  my_light : Int
+  opp_light : Int
+  my_aurora : Int
+  opp_aurora : Int
+  // 設置。ws round-trip で落とさない。0 は無し。詳細は hazard.mbt。
+  my_stealth : Int
+  opp_stealth : Int
+  my_spikes : Int
+  opp_spikes : Int
+  my_toxic : Int
+  opp_toxic : Int
+  my_web : Int
+  opp_web : Int
+  // SwitchingGameState のほろびカウント。ws round-trip で落とさない。0 は未付与。
+  my_perish : Int
+  opp_perish : Int
   // ターン開始時の ねこだまし / であいがしら 初行動フラグ。行動の成否では途中更新しない。
   my_fresh : Bool?
   opp_fresh : Bool?
@@ -408,6 +502,8 @@ priv struct TurnWorkspace {
   // SwitchingGameState と同じ slot ごとのもらいび状態。ws round-trip で落とさない。
   my_flash_fire : Array[Bool]
   opp_flash_fire : Array[Bool]
+  my_traced : Array[String]
+  opp_traced : Array[String]
   turn : Int
 }
 
@@ -434,6 +530,36 @@ fn ws_from_state(state : SwitchingGameState) -> TurnWorkspace {
     opp_disguise_busted: state.opp_disguise_busted.copy(),
     my_flinched: state.my_flinched,
     opp_flinched: state.opp_flinched,
+    my_confusion: state.my_confusion,
+    opp_confusion: state.opp_confusion,
+    my_attract: state.my_attract,
+    opp_attract: state.opp_attract,
+    my_bind: state.my_bind,
+    opp_bind: state.opp_bind,
+    my_choice: state.my_choice,
+    opp_choice: state.opp_choice,
+    my_two_turn: state.my_two_turn,
+    opp_two_turn: state.opp_two_turn,
+    my_stall: state.my_stall,
+    opp_stall: state.opp_stall,
+    my_protect: state.my_protect,
+    opp_protect: state.opp_protect,
+    my_reflect: state.my_reflect,
+    opp_reflect: state.opp_reflect,
+    my_light: state.my_light,
+    opp_light: state.opp_light,
+    my_aurora: state.my_aurora,
+    opp_aurora: state.opp_aurora,
+    my_stealth: state.my_stealth,
+    opp_stealth: state.opp_stealth,
+    my_spikes: state.my_spikes,
+    opp_spikes: state.opp_spikes,
+    my_toxic: state.my_toxic,
+    opp_toxic: state.opp_toxic,
+    my_web: state.my_web,
+    opp_web: state.opp_web,
+    my_perish: state.my_perish,
+    opp_perish: state.opp_perish,
     my_fresh: state.my_fresh,
     opp_fresh: state.opp_fresh,
     my_moves_used: state.my_moves_used.copy(),
@@ -450,6 +576,8 @@ fn ws_from_state(state : SwitchingGameState) -> TurnWorkspace {
     field_turns_left: state.field_turns_left,
     my_flash_fire: state.my_flash_fire.copy(),
     opp_flash_fire: state.opp_flash_fire.copy(),
+    my_traced: state.my_traced.copy(),
+    opp_traced: state.opp_traced.copy(),
     turn: state.turn,
   }
 }
@@ -477,6 +605,36 @@ fn ws_to_state(ws : TurnWorkspace, bump_turn~ : Bool) -> SwitchingGameState {
     opp_disguise_busted: ws.opp_disguise_busted.copy(),
     my_flinched: ws.my_flinched,
     opp_flinched: ws.opp_flinched,
+    my_confusion: ws.my_confusion,
+    opp_confusion: ws.opp_confusion,
+    my_attract: ws.my_attract,
+    opp_attract: ws.opp_attract,
+    my_bind: ws.my_bind,
+    opp_bind: ws.opp_bind,
+    my_choice: ws.my_choice,
+    opp_choice: ws.opp_choice,
+    my_two_turn: ws.my_two_turn,
+    opp_two_turn: ws.opp_two_turn,
+    my_stall: ws.my_stall,
+    opp_stall: ws.opp_stall,
+    my_protect: ws.my_protect,
+    opp_protect: ws.opp_protect,
+    my_reflect: ws.my_reflect,
+    opp_reflect: ws.opp_reflect,
+    my_light: ws.my_light,
+    opp_light: ws.opp_light,
+    my_aurora: ws.my_aurora,
+    opp_aurora: ws.opp_aurora,
+    my_stealth: ws.my_stealth,
+    opp_stealth: ws.opp_stealth,
+    my_spikes: ws.my_spikes,
+    opp_spikes: ws.opp_spikes,
+    my_toxic: ws.my_toxic,
+    opp_toxic: ws.opp_toxic,
+    my_web: ws.my_web,
+    opp_web: ws.opp_web,
+    my_perish: ws.my_perish,
+    opp_perish: ws.opp_perish,
     my_fresh: ws.my_fresh,
     opp_fresh: ws.opp_fresh,
     my_moves_used: ws.my_moves_used.copy(),
@@ -493,6 +651,8 @@ fn ws_to_state(ws : TurnWorkspace, bump_turn~ : Bool) -> SwitchingGameState {
     field_turns_left: ws.field_turns_left,
     my_flash_fire: ws.my_flash_fire.copy(),
     opp_flash_fire: ws.opp_flash_fire.copy(),
+    my_traced: ws.my_traced.copy(),
+    opp_traced: ws.opp_traced.copy(),
     turn: if bump_turn {
       ws.turn + 1
     } else {
@@ -571,7 +731,7 @@ fn status_move_fail_state(
   ) {
     None => None
     Some((atk, def)) =>
-      if status_move_fails_on_foe(atk, mv, def, state.weather) {
+      if status_move_fails_on_foe(atk, mv, def, state.weather, field=state.field) {
         Some(
           with_max_hp_recoil(
             with_crash_damage(
@@ -618,6 +778,19 @@ fn resolve_attacker_leg(
   dmg_cache : DamageCache,
   foe_move : @model.Move?,
 ) -> Array[(Double, SwitchingGameState)] {
+  let attacker_for_tt = if attacker_is_me {
+    my_team[ws.my_active]
+  } else {
+    opp_team[ws.opp_active]
+  }
+  let (ws, tt_phase) = apply_two_turn_to_ws(
+    ws,
+    attacker_is_me,
+    attacker_move,
+    attacker_mv_idx,
+    attacker_for_tt,
+    attacker_mega_now,
+  )
   // Phase 2-E (#91): damage application + post-hit effects + 4 fanout は
   // apply_damage_variants_fanout に統合され、variant ごとに chance-node leaf
   // を生成する。workspace は damage 適用前の状態で state にスナップショット
@@ -657,6 +830,35 @@ fn resolve_attacker_leg(
   }
   let pre_dmg_defender_hp = defender_hps[defender_active]
   let pre_damage_state = ws_to_state(ws, bump_turn=false)
+  let tt_charge = match tt_phase {
+    TtCharge => true
+    _ => false
+  }
+  if tt_charge {
+    return [(1.0, pre_damage_state)]
+  }
+  // まもるは攻撃ではない。姿隠しの外れやサイコフィールドより前に解決する。
+  // まもる以外はこの if に入らない。
+  if is_protect_move(attacker_move.name) {
+    let protect_team = if attacker_is_me { my_team } else { opp_team }
+    return protect_use_outcomes(
+      pre_damage_state,
+      attacker_is_me,
+      attacker_active,
+      protect_team,
+      attacker_move,
+    )
+  }
+  let tt_def_lock = if attacker_is_me { ws.opp_two_turn } else { ws.my_two_turn }
+  let tt_def_team = if attacker_is_me { opp_team } else { my_team }
+  let tt_def_name = charged_vanish_name(tt_def_team, defender_active, tt_def_lock)
+  // ほろびのうた以外は従来どおり姿隠しで技全体が不発。ほろびのうたは相手だけ外し、
+  // 自分のカウントは下の perish_song_outcomes で付ける。
+  let foe_vanished = tt_def_name != "" &&
+    !two_turn_hits(attacker_move.name, tt_def_name)
+  if foe_vanished && !is_perish_song(attacker_move.name) {
+    return [(1.0, pre_damage_state)]
+  }
   let attacker_team = if attacker_is_me { my_team } else { opp_team }
   let defender_team_eff = if attacker_is_me { opp_team } else { my_team }
   // Stage G-3: Psychic field blocks priority>0 moves against grounded
@@ -725,6 +927,92 @@ fn resolve_attacker_leg(
     Some(st) => return [(1.0, st)]
     None => ()
   }
+  // ほろびのうたはまもるより前。音技一般はここを通らない。
+  // サイコフィールド / 状態異常の不発より後なので、それらで技全体が落ちたときは付かない。
+  if is_perish_song(attacker_move.name) {
+    return perish_song_outcomes(
+      pre_damage_state,
+      attacker_is_me,
+      attacker_active,
+      defender_active,
+      attacker_team,
+      defender_team_eff,
+      attacker_move,
+      foe_vanished,
+    )
+  }
+  // 相手がこのターンに守っているときだけ。旗が 0 なら従来のダメージ経路。
+  let def_guard = if attacker_is_me { ws.opp_protect } else { ws.my_protect }
+  let mut protect_quarter = false
+  if def_guard != 0 {
+    let atk_ab = effective_combatant(atk_c, atk_is_mega).ability
+    match protect_interaction(def_guard, attacker_move, atk_ab) {
+      PvBlock =>
+        return [
+          (
+            1.0,
+            protect_blocked_state(
+              pre_damage_state,
+              attacker_is_me,
+              attacker_active,
+              defender_active,
+              attacker_team,
+              attacker_move,
+              def_guard,
+              pre_dmg_defender_hp > 0,
+            ),
+          ),
+        ]
+      PvQuarter => protect_quarter = true
+      PvBreak | PvThrough => ()
+    }
+  }
+  // 壁を張る技だけ。まもるで防がれたときは上で return している。
+  if is_screen_move(attacker_move.name) {
+    return screen_use_outcomes(
+      pre_damage_state,
+      attacker_is_me,
+      attacker_active,
+      attacker_team,
+      attacker_move,
+      atk_consumed,
+    )
+  }
+  // 設置を張る技だけ。まもるで防がれたときは上で return している。
+  if is_hazard_setter(attacker_move.name) {
+    return hazard_set_outcomes(
+      pre_damage_state,
+      attacker_is_me,
+      attacker_active,
+      defender_active,
+      attacker_team,
+      defender_team_eff,
+      attacker_move,
+    )
+  }
+  // 壊す技で受け側に壁があるときだけ割る。無いときは同じ workspace / state。
+  // きりばらいは相手側に設置があるときだけ外す。0 なら #243 の壁だけ。
+  let hazard_cleared = attacker_move.name == "きりばらい" &&
+    defender_has_hazard_ws(ws, attacker_is_me)
+  let screen_broken = breaks_screens(attacker_move.name) &&
+    defender_has_screen(ws, attacker_is_me)
+  let ws_hit = if screen_broken {
+    let cleared = clear_defender_screens_ws(ws, attacker_is_me)
+    if hazard_cleared {
+      clear_defender_hazards_ws(cleared, attacker_is_me)
+    } else {
+      cleared
+    }
+  } else if hazard_cleared {
+    clear_defender_hazards_ws(ws, attacker_is_me)
+  } else {
+    ws
+  }
+  let hit_state = if screen_broken || hazard_cleared {
+    ws_to_state(ws_hit, bump_turn=false)
+  } else {
+    pre_damage_state
+  }
   // Protean/Libero: 攻撃側スロットの type は変化後タイプ (attacker STAB) に、
   // 被弾側スロットの type は変化後タイプ (防御相性) に override する。攻撃側の
   // 配列は attacker_is_me で決まり、被弾側はその逆。index は active スロット。
@@ -765,7 +1053,20 @@ fn resolve_attacker_leg(
     attacker_active,
     defender_active,
   )
-  let outcomes = damage_variants_cached(
+  let (def_reflect, def_light, def_aurora) = if attacker_is_me {
+    (ws_hit.opp_reflect, ws_hit.opp_light, ws_hit.opp_aurora)
+  } else {
+    (ws_hit.my_reflect, ws_hit.my_light, ws_hit.my_aurora)
+  }
+  let hit_wall = screen_wall(
+    def_reflect,
+    def_light,
+    def_aurora,
+    attacker_move.category,
+    effective_combatant(atk_c, atk_is_mega).ability,
+    attacker_move.name,
+  )
+  let outcomes_raw = damage_variants_cached(
     dmg_cache,
     attacker_is_me,
     attacker_active,
@@ -787,9 +1088,18 @@ fn resolve_attacker_leg(
     def_disguise_intact~,
     atk_flash_fire~,
     def_flash_fire~,
+    wall=hit_wall,
   )
-      apply_damage_variants_fanout(
-        pre_damage_state,
+  let scaled = scale_two_turn_outcomes(
+    outcomes_raw, attacker_move.name, ws.weather, tt_def_name,
+  )
+  let outcomes = if protect_quarter {
+    scale_protect_quarter(scaled)
+  } else {
+    scaled
+  }
+  let leaves = apply_damage_variants_fanout(
+    hit_state,
     outcomes,
     attacker_is_me~,
     attacker_active~,
@@ -798,6 +1108,29 @@ fn resolve_attacker_leg(
     attacker_team~,
     defender_team=defender_team_eff,
     pre_dmg_defender_hp~,
+  )
+  let after_protect = if protect_quarter {
+    map_protect_contact(
+      leaves,
+      attacker_is_me,
+      attacker_active,
+      attacker_team,
+      attacker_move,
+      def_guard,
+    )
+  } else {
+    leaves
+  }
+  // 設置でも除去でもない技は同じ配列を返す。
+  hazard_after_hit_leaves(
+    after_protect,
+    attacker_is_me,
+    attacker_active,
+    defender_active,
+    attacker_team,
+    defender_team_eff,
+    attacker_move,
+    effective_combatant(atk_c, atk_is_mega).ability,
   )
 }
 
@@ -998,6 +1331,36 @@ fn clone_state(
     opp_disguise_busted: state.opp_disguise_busted.copy(),
     my_flinched: state.my_flinched,
     opp_flinched: state.opp_flinched,
+    my_confusion: state.my_confusion,
+    opp_confusion: state.opp_confusion,
+    my_attract: state.my_attract,
+    opp_attract: state.opp_attract,
+    my_bind: state.my_bind,
+    opp_bind: state.opp_bind,
+    my_choice: state.my_choice,
+    opp_choice: state.opp_choice,
+    my_two_turn: state.my_two_turn,
+    opp_two_turn: state.opp_two_turn,
+    my_stall: state.my_stall,
+    opp_stall: state.opp_stall,
+    my_protect: state.my_protect,
+    opp_protect: state.opp_protect,
+    my_reflect: state.my_reflect,
+    opp_reflect: state.opp_reflect,
+    my_light: state.my_light,
+    opp_light: state.opp_light,
+    my_aurora: state.my_aurora,
+    opp_aurora: state.opp_aurora,
+    my_stealth: state.my_stealth,
+    opp_stealth: state.opp_stealth,
+    my_spikes: state.my_spikes,
+    opp_spikes: state.opp_spikes,
+    my_toxic: state.my_toxic,
+    opp_toxic: state.opp_toxic,
+    my_web: state.my_web,
+    opp_web: state.opp_web,
+    my_perish: state.my_perish,
+    opp_perish: state.opp_perish,
     my_fresh: state.my_fresh,
     opp_fresh: state.opp_fresh,
     my_moves_used: state.my_moves_used.copy(),
@@ -1014,6 +1377,8 @@ fn clone_state(
     field_turns_left: state.field_turns_left,
     my_flash_fire: state.my_flash_fire.copy(),
     opp_flash_fire: state.opp_flash_fire.copy(),
+    my_traced: state.my_traced.copy(),
+    opp_traced: state.opp_traced.copy(),
     turn: state.turn + turn_delta,
   }
 }
@@ -1206,18 +1571,23 @@ pub fn transition_with_cache(
   let opp_flash_fire_new = state.opp_flash_fire.copy()
   let my_protean_locked_new = state.my_protean_locked.copy()
   let opp_protean_locked_new = state.opp_protean_locked.copy()
+  let my_traced_new = state.my_traced.copy()
+  let opp_traced_new = state.opp_traced.copy()
   if my_mega_trigger {
     my_megaed_new[state.my_active] = true
     // Stage 5: mega は Protean ロックを解除し再発動可能にする (megaed と対)。
     if state.my_active < my_protean_locked_new.length() {
       my_protean_locked_new[state.my_active] = ""
     }
+    // メガの瞬間はトレースしない。前のコピーはここで外す。
+    clear_traced_slot(my_traced_new, state.my_active)
   }
   if opp_mega_trigger {
     opp_megaed_new[state.opp_active] = true
     if state.opp_active < opp_protean_locked_new.length() {
       opp_protean_locked_new[state.opp_active] = ""
     }
+    clear_traced_slot(opp_traced_new, state.opp_active)
   }
   // しろいハーブ: メガ進化の直後に両 active を判定する (Showdown onAnyAfterMega)。
   // メガはランクを変えないので、実到達では no-op (held_item_stat_reset.mbt 参照)。
@@ -1229,6 +1599,16 @@ pub fn transition_with_cache(
   }
   let my_mega_used_new = state.my_mega_used || my_mega_trigger
   let opp_mega_used_new = state.opp_mega_used || opp_mega_trigger
+  // トレースが無い（全 "" / 長さ 0）ときは同じ参照。あるときだけ複製する。
+  let my_team_base = my_team
+  let opp_team_base = opp_team
+  let mut my_team = overlay_traced_team(
+    my_team_base, my_traced_new, my_megaed_new,
+  )
+  let mut opp_team = overlay_traced_team(
+    opp_team_base, opp_traced_new, opp_megaed_new,
+  )
+  let mut trace_tie : Array[TraceEntrySnap] = []
   let mut my_active_new = state.my_active
   let mut opp_active_new = state.opp_active
   // Track a single attack event for status fan-out after the state is built.
@@ -1242,6 +1622,9 @@ pub fn transition_with_cache(
   // damage sites so apply_item_pre/post_damage_proc_fanout can reconstruct
   // the dealt damage (= pre - post) and gate full-HP triggers (きあいのタスキ).
   let mut pre_dmg_defender_hp : Int = 0
+  // どくびしの吸収だけ層が減る。0 のままなら下のリテラルは従来と同じ値。
+  let mut my_toxic_now = state.my_toxic
+  let mut opp_toxic_now = state.opp_toxic
   match (my_core, opp_core) {
     (Switch(i), Switch(j)) => {
       my_active_new = i
@@ -1280,21 +1663,73 @@ pub fn transition_with_cache(
       if state.opp_active < opp_protean_locked_new.length() {
         opp_protean_locked_new[state.opp_active] = ""
       }
+      clear_traced_slot(my_traced_new, state.my_active)
+      clear_traced_slot(opp_traced_new, state.opp_active)
       // 再生力: 出ていく slot だけ。同時交代でも互いの回復は独立。ひんしは不発。
+      // 判定はクリア前の実効特性（コピーした再生力を含む view）。
       apply_regenerator_switch_out(
         my_team, state.my_active, my_megaed_new, my_hps_new,
       )
       apply_regenerator_switch_out(
         opp_team, state.opp_active, opp_megaed_new, opp_hps_new,
       )
-      // 登場時いかく: 双方同時登場は entrant ごとに 1 回ずつ。いかく持ちと
-      // 反射系特性は同一個体に同居しないので呼び出し順は結果に影響しない。
-      apply_intimidate_entry(
-        my_team, i, my_megaed_new, my_ranks_new, opp_team, j, opp_megaed_new, opp_ranks_new,
+      // 設置はランクリセットの後、いかくの前。層が 0 なら配列もフラグも変わらない。
+      let (my_tx, my_dead) = note_switch_hazards(
+        my_team, i, my_megaed_new, my_hps_new, my_status_new, my_ranks_new,
+        state.my_stealth, state.my_spikes, my_toxic_now, state.my_web, state.weather,
       )
-      apply_intimidate_entry(
-        opp_team, j, opp_megaed_new, opp_ranks_new, my_team, i, my_megaed_new, my_ranks_new,
+      let (opp_tx, opp_dead) = note_switch_hazards(
+        opp_team, j, opp_megaed_new, opp_hps_new, opp_status_new, opp_ranks_new,
+        state.opp_stealth, state.opp_spikes, opp_toxic_now, state.opp_web, state.weather,
       )
+      my_toxic_now = my_tx
+      opp_toxic_now = opp_tx
+      // どちらも生きているときは従来のトレース解決をそのまま通す。
+      if !my_dead && !opp_dead {
+        // どちらもトレースでないときは従来どおり自分→相手の順でいかく。
+        // トレースがいるときだけ素早さ順。結果が同じなら分岐を増やさない。
+        match resolve_trace_entries(
+          my_team_base, i, my_megaed_new, my_status_new, my_ranks_new, my_traced_new,
+          opp_team_base, j, opp_megaed_new, opp_status_new, opp_ranks_new, opp_traced_new,
+        ) {
+          None => {
+            apply_intimidate_entry(
+              my_team, i, my_megaed_new, my_ranks_new, opp_team, j, opp_megaed_new, opp_ranks_new,
+            )
+            apply_intimidate_entry(
+              opp_team, j, opp_megaed_new, opp_ranks_new, my_team, i, my_megaed_new, my_ranks_new,
+            )
+          }
+          Some(snaps) =>
+            if snaps.length() == 1 {
+              install_trace_snap(
+                snaps[0], my_ranks_new, opp_ranks_new, my_traced_new, opp_traced_new,
+              )
+            } else {
+              trace_tie = snaps
+            }
+        }
+      } else {
+        // 設置でひんしになった側のいかくは撃たない。生きている側だけ。
+        if !my_dead {
+          apply_intimidate_entry(
+            my_team, i, my_megaed_new, my_ranks_new, opp_team, j, opp_megaed_new, opp_ranks_new,
+          )
+          apply_trace_after_switch(
+            my_team_base, i, my_megaed_new, my_traced_new, my_ranks_new,
+            opp_team_base, j, opp_megaed_new, opp_traced_new, opp_ranks_new,
+          )
+        }
+        if !opp_dead {
+          apply_intimidate_entry(
+            opp_team, j, opp_megaed_new, opp_ranks_new, my_team, i, my_megaed_new, my_ranks_new,
+          )
+          apply_trace_after_switch(
+            opp_team_base, j, opp_megaed_new, opp_traced_new, opp_ranks_new,
+            my_team_base, i, my_megaed_new, my_traced_new, my_ranks_new,
+          )
+        }
+      }
     }
     (Switch(i), UseMove(mj)) => {
       my_active_new = i
@@ -1314,31 +1749,44 @@ pub fn transition_with_cache(
       if state.my_active < my_protean_locked_new.length() {
         my_protean_locked_new[state.my_active] = ""
       }
+      clear_traced_slot(my_traced_new, state.my_active)
       // 再生力: 自分の出ていく slot。交代先 (i) と相手 active は回復しない。
       apply_regenerator_switch_out(
         my_team, state.my_active, my_megaed_new, my_hps_new,
       )
-      // 登場時いかく: base_state 構築前 (= 交代→いかく→技 の本家順序)。この
-      // 直後の opp の物理技は A-1 の opp_ranks_new で計算される。
-      apply_intimidate_entry(
-        my_team,
-        i,
-        my_megaed_new,
-        my_ranks_new,
-        opp_team,
-        state.opp_active,
-        opp_megaed_new,
-        opp_ranks_new,
+      let (tx, dead) = note_switch_hazards(
+        my_team, i, my_megaed_new, my_hps_new, my_status_new, my_ranks_new,
+        state.my_stealth, state.my_spikes, my_toxic_now, state.my_web, state.weather,
       )
-      // Phase 2-E (#91): damage application + post-hit effects + 4 fanout
-      // are deferred to apply_damage_variants_fanout in the Some(...) arm
-      // below, which fans the chance-node leaves across hit-count variants.
-      // Only the pre-damage HP snapshot survives in the local mut so the
-      // post-hit fanouts can gate full-HP triggers (resist berry / sash).
-      pre_dmg_defender_hp = my_hps_new[i]
-      attack_event = Some((false, i, opp_team[state.opp_active].moves[mj], mj))
-      // Last Resort 解禁判定用に opp が選択した move を「使用済み」として記録。
-      mark_move_used_inplace(opp_moves_used_new, state.opp_active, mj)
+      my_toxic_now = tx
+      // 設置でひんしなら相手の技もいかくも撃たない。層 0 では dead は false。
+      if !dead {
+        // 登場時いかく: base_state 構築前 (= 交代→いかく→技 の本家順序)。この
+        // 直後の opp の物理技は A-1 の opp_ranks_new で計算される。
+        apply_intimidate_entry(
+          my_team,
+          i,
+          my_megaed_new,
+          my_ranks_new,
+          opp_team,
+          state.opp_active,
+          opp_megaed_new,
+          opp_ranks_new,
+        )
+        apply_trace_after_switch(
+          my_team_base, i, my_megaed_new, my_traced_new, my_ranks_new,
+          opp_team_base, state.opp_active, opp_megaed_new, opp_traced_new, opp_ranks_new,
+        )
+        // Phase 2-E (#91): damage application + post-hit effects + 4 fanout
+        // are deferred to apply_damage_variants_fanout in the Some(...) arm
+        // below, which fans the chance-node leaves across hit-count variants.
+        // Only the pre-damage HP snapshot survives in the local mut so the
+        // post-hit fanouts can gate full-HP triggers (resist berry / sash).
+        pre_dmg_defender_hp = my_hps_new[i]
+        attack_event = Some((false, i, opp_team[state.opp_active].moves[mj], mj))
+        // Last Resort 解禁判定用に opp が選択した move を「使用済み」として記録。
+        mark_move_used_inplace(opp_moves_used_new, state.opp_active, mj)
+      }
     }
     (UseMove(mi), Switch(j)) => {
       opp_active_new = j
@@ -1358,28 +1806,41 @@ pub fn transition_with_cache(
       if state.opp_active < opp_protean_locked_new.length() {
         opp_protean_locked_new[state.opp_active] = ""
       }
+      clear_traced_slot(opp_traced_new, state.opp_active)
       // 再生力: 相手の出ていく slot。交代先 (j) と自分 active は回復しない。
       apply_regenerator_switch_out(
         opp_team, state.opp_active, opp_megaed_new, opp_hps_new,
       )
-      // 登場時いかく: base_state 構築前 (= 交代→いかく→技 の本家順序)。my の
-      // 物理技は A-1 の my_ranks_new で計算される。
-      apply_intimidate_entry(
-        opp_team,
-        j,
-        opp_megaed_new,
-        opp_ranks_new,
-        my_team,
-        state.my_active,
-        my_megaed_new,
-        my_ranks_new,
+      let (tx, dead) = note_switch_hazards(
+        opp_team, j, opp_megaed_new, opp_hps_new, opp_status_new, opp_ranks_new,
+        state.opp_stealth, state.opp_spikes, opp_toxic_now, state.opp_web, state.weather,
       )
-      // Phase 2-E (#91): see (Switch, UseMove) for rationale — damage and
-      // post-hit effects are handled per-variant in the Some(...) arm.
-      pre_dmg_defender_hp = opp_hps_new[j]
-      attack_event = Some((true, j, my_team[state.my_active].moves[mi], mi))
-      // Last Resort 解禁判定用に my が選択した move を「使用済み」として記録。
-      mark_move_used_inplace(my_moves_used_new, state.my_active, mi)
+      opp_toxic_now = tx
+      // 設置でひんしなら自分の技もいかくも撃たない。層 0 では dead は false。
+      if !dead {
+        // 登場時いかく: base_state 構築前 (= 交代→いかく→技 の本家順序)。my の
+        // 物理技は A-1 の my_ranks_new で計算される。
+        apply_intimidate_entry(
+          opp_team,
+          j,
+          opp_megaed_new,
+          opp_ranks_new,
+          my_team,
+          state.my_active,
+          my_megaed_new,
+          my_ranks_new,
+        )
+        apply_trace_after_switch(
+          opp_team_base, j, opp_megaed_new, opp_traced_new, opp_ranks_new,
+          my_team_base, state.my_active, my_megaed_new, my_traced_new, my_ranks_new,
+        )
+        // Phase 2-E (#91): see (Switch, UseMove) for rationale — damage and
+        // post-hit effects are handled per-variant in the Some(...) arm.
+        pre_dmg_defender_hp = opp_hps_new[j]
+        attack_event = Some((true, j, my_team[state.my_active].moves[mi], mi))
+        // Last Resort 解禁判定用に my が選択した move を「使用済み」として記録。
+        mark_move_used_inplace(my_moves_used_new, state.my_active, mi)
+      }
     }
     (UseMove(mi), UseMove(mj)) => {
       let me = my_team[state.my_active]
@@ -1401,6 +1862,8 @@ pub fn transition_with_cache(
         opp_mega_now,
         opp_para,
         state.opp_hps[state.opp_active],
+        me_item_consumed=slot_flag(state.my_item_consumed, state.my_active),
+        opp_item_consumed=slot_flag(state.opp_item_consumed, state.opp_active),
       )
       // Last Resort 解禁判定用に両サイドの move を「使用済み」として記録。
       // resolve_moves は state を ws に変換して回すので、state を新しい mask で
@@ -1413,6 +1876,11 @@ pub fn transition_with_cache(
           state.opp_active,
           mj,
         ),
+        // resolve_moves は state から workspace を作り直す。メガの瞬間に外した
+        // トレースを渡さないと、出力が発動前のコピーを持ち越す。内容が同じ
+        // （トレース無し / メガ無し）なら参照が変わるだけで値は変わらない。
+        my_traced: my_traced_new,
+        opp_traced: opp_traced_new,
       }
       if s == 0 {
         // Speed tie: return two outcomes so the caller averages successor
@@ -1455,6 +1923,117 @@ pub fn transition_with_cache(
     // Any remaining arm is unreachable — treat as a no-op turn advance.
     (_, _) => ()
   }
+  // 交代した側のこんらんは、このあとの攻撃より前に捨てる。交代していない側は
+  // そのまま。攻撃で付いたこんらんは fanout がこの 0 の上に書く。
+  let my_confusion_sw = confusion_after_switch(state, my_action, true)
+  let opp_confusion_sw = confusion_after_switch(state, opp_action, false)
+  // 交代が片方でもあれば両方のメロメロを、攻撃より前に捨てる。
+  let (my_attract_sw, opp_attract_sw) = attract_flags_after_switch(
+    state, my_action, opp_action,
+  )
+  // バインドも同じ境界。付与した側が出ても、された側が出ても両方 0。
+  let (my_bind_sw, opp_bind_sw) = bind_flags_after_switch(
+    state, my_action, opp_action,
+  )
+  // 同時登場の同速で、順序によって着地が違うときだけ 2 本に分ける。
+  // トレースが無い arm では trace_tie は空のまま。
+  if trace_tie.length() >= 2 {
+    let outs : Array[(Double, SwitchingGameState)] = []
+    for snap in trace_tie {
+      let my_r = my_ranks_new.copy()
+      let opp_r = opp_ranks_new.copy()
+      let my_t = my_traced_new.copy()
+      let opp_t = opp_traced_new.copy()
+      let my_h = my_hps_new.copy()
+      let opp_h = opp_hps_new.copy()
+      let my_i = my_item_consumed_new.copy()
+      let opp_i = opp_item_consumed_new.copy()
+      install_trace_snap(snap, my_r, opp_r, my_t, opp_t)
+      apply_held_item_stat_reset_pair(
+        my_team_base, my_active_new, my_h, my_r, my_i,
+        opp_team_base, opp_active_new, opp_h, opp_r, opp_i,
+      )
+      outs.push((
+        snap.prob,
+        {
+          my_active: my_active_new,
+          opp_active: opp_active_new,
+          my_hps: my_h,
+          opp_hps: opp_h,
+          my_ranks: my_r,
+          opp_ranks: opp_r,
+          my_mega_used: my_mega_used_new,
+          opp_mega_used: opp_mega_used_new,
+          my_megaed: my_megaed_new,
+          opp_megaed: opp_megaed_new,
+          my_status: my_status_new,
+          opp_status: opp_status_new,
+          my_must_recharge: my_must_recharge_new,
+          opp_must_recharge: opp_must_recharge_new,
+          my_item_consumed: my_i,
+          opp_item_consumed: opp_i,
+          my_disguise_busted: state.my_disguise_busted.copy(),
+          opp_disguise_busted: state.opp_disguise_busted.copy(),
+          my_flinched: state.my_flinched,
+          opp_flinched: state.opp_flinched,
+          my_confusion: my_confusion_sw,
+          opp_confusion: opp_confusion_sw,
+          my_attract: my_attract_sw,
+          opp_attract: opp_attract_sw,
+          my_bind: my_bind_sw,
+          opp_bind: opp_bind_sw,
+          my_choice: -1,
+          opp_choice: -1,
+          my_two_turn: -1,
+          opp_two_turn: -1,
+          my_stall: stall_after_switch(state.my_stall, my_action),
+          opp_stall: stall_after_switch(state.opp_stall, opp_action),
+          my_protect: 0,
+          opp_protect: 0,
+          my_reflect: state.my_reflect,
+          opp_reflect: state.opp_reflect,
+          my_light: state.my_light,
+          opp_light: state.opp_light,
+          my_aurora: state.my_aurora,
+          opp_aurora: state.opp_aurora,
+          my_stealth: state.my_stealth,
+          opp_stealth: state.opp_stealth,
+          my_spikes: state.my_spikes,
+          opp_spikes: state.opp_spikes,
+          my_toxic: my_toxic_now,
+          opp_toxic: opp_toxic_now,
+          my_web: state.my_web,
+          opp_web: state.opp_web,
+          my_perish: perish_after_switch(state.my_perish, my_action),
+          opp_perish: perish_after_switch(state.opp_perish, opp_action),
+          my_fresh: state.my_fresh,
+          opp_fresh: state.opp_fresh,
+          my_moves_used: my_moves_used_new,
+          opp_moves_used: opp_moves_used_new,
+          weather: state.weather,
+          weather_turns_left: state.weather_turns_left,
+          my_leech_seeded: my_leech_seeded_new,
+          opp_leech_seeded: opp_leech_seeded_new,
+          my_protean_locked: my_protean_locked_new,
+          opp_protean_locked: opp_protean_locked_new,
+          my_wish_turns: state.my_wish_turns,
+          opp_wish_turns: state.opp_wish_turns,
+          field: state.field,
+          field_turns_left: state.field_turns_left,
+          my_flash_fire: my_flash_fire_new,
+          opp_flash_fire: opp_flash_fire_new,
+          my_traced: my_t,
+          opp_traced: opp_t,
+          turn: state.turn + 1,
+        },
+      ))
+    }
+    return settle_fresh_outcomes(
+      outs, state.my_fresh, state.opp_fresh, my_action, opp_action,
+    )
+  }
+  my_team = overlay_traced_team(my_team_base, my_traced_new, my_megaed_new)
+  opp_team = overlay_traced_team(opp_team_base, opp_traced_new, opp_megaed_new)
   // しろいハーブ: 登場時いかく (Switch arm 内) の直後に両 active を判定する。登場した
   // 個体は技より前に判定されるので、いかく で下がった能力はこのターンの技に効く前に解除される。
   apply_held_item_stat_reset_pair(
@@ -1485,6 +2064,36 @@ pub fn transition_with_cache(
     opp_disguise_busted: state.opp_disguise_busted.copy(),
     my_flinched: state.my_flinched,
     opp_flinched: state.opp_flinched,
+    my_confusion: my_confusion_sw,
+    opp_confusion: opp_confusion_sw,
+    my_attract: my_attract_sw,
+    opp_attract: opp_attract_sw,
+    my_bind: my_bind_sw,
+    opp_bind: opp_bind_sw,
+    my_choice: -1,
+    opp_choice: -1,
+    my_two_turn: -1,
+    opp_two_turn: -1,
+    my_stall: stall_after_switch(state.my_stall, my_action),
+    opp_stall: stall_after_switch(state.opp_stall, opp_action),
+    my_protect: 0,
+    opp_protect: 0,
+    my_reflect: state.my_reflect,
+    opp_reflect: state.opp_reflect,
+    my_light: state.my_light,
+    opp_light: state.opp_light,
+    my_aurora: state.my_aurora,
+    opp_aurora: state.opp_aurora,
+    my_stealth: state.my_stealth,
+    opp_stealth: state.opp_stealth,
+    my_spikes: state.my_spikes,
+    opp_spikes: state.opp_spikes,
+    my_toxic: my_toxic_now,
+    opp_toxic: opp_toxic_now,
+    my_web: state.my_web,
+    opp_web: state.opp_web,
+    my_perish: perish_after_switch(state.my_perish, my_action),
+    opp_perish: perish_after_switch(state.opp_perish, opp_action),
     my_fresh: state.my_fresh,
     opp_fresh: state.opp_fresh,
     my_moves_used: my_moves_used_new,
@@ -1501,6 +2110,8 @@ pub fn transition_with_cache(
     field_turns_left: state.field_turns_left,
     my_flash_fire: my_flash_fire_new,
     opp_flash_fire: opp_flash_fire_new,
+    my_traced: my_traced_new,
+    opp_traced: opp_traced_new,
     turn: state.turn + 1,
   }
   // fresh はターン開始値から決める。途中のコピーが落としてもここで上書きする。
@@ -1509,6 +2120,38 @@ pub fn transition_with_cache(
     None => [(1.0, base_state)]
     Some((attacker_is_me, target_slot, used_move, mv_idx)) => {
       let attacker_slot = target_active(base_state, attacker_is_me)
+      let atk_team_tt = if attacker_is_me { my_team } else { opp_team }
+      let def_team_tt = if attacker_is_me { opp_team } else { my_team }
+      let atk_lock_tt = if attacker_is_me {
+        state.my_two_turn
+      } else {
+        state.opp_two_turn
+      }
+      let atk_mega_tt = if attacker_is_me { my_mega_now } else { opp_mega_now }
+      let def_lock_tt = -1
+      let base_state = match gate_two_turn_attack(
+          base_state,
+          attacker_is_me,
+          attacker_slot,
+          target_slot,
+          used_move,
+          mv_idx,
+          atk_team_tt,
+          def_team_tt,
+          atk_mega_tt,
+          atk_lock_tt,
+          def_lock_tt,
+        ) {
+        TwoTurnStop(st) =>
+          return settle_fresh_outcomes(
+            [(1.0, st)],
+            state.my_fresh,
+            state.opp_fresh,
+            my_action,
+            opp_action,
+          )
+        TwoTurnGo(st) => st
+      }
       let attacker_ranks = if attacker_is_me {
         base_state.my_ranks
       } else {
@@ -1530,6 +2173,21 @@ pub fn transition_with_cache(
         base_state.opp_megaed[target_slot]
       } else {
         base_state.my_megaed[target_slot]
+      }
+      if is_protect_move(used_move.name) {
+        return settle_fresh_outcomes(
+          protect_use_outcomes(
+            base_state,
+            attacker_is_me,
+            attacker_slot,
+            attacker_team,
+            used_move,
+          ),
+          state.my_fresh,
+          state.opp_fresh,
+          my_action,
+          opp_action,
+        )
       }
       // Stage G-3: resolve_attacker_leg と同じ Psychic-priority guard を
       // Switch-vs-UseMove の DP path にも適用する。これがないと priority 技が
@@ -1607,6 +2265,22 @@ pub fn transition_with_cache(
           )
         None => ()
       }
+      match perish_song_or_none(
+        base_state,
+        attacker_is_me,
+        attacker_slot,
+        target_slot,
+        attacker_team,
+        defender_team_eff,
+        used_move,
+        charged_vanish_name(def_team_tt, target_slot, def_lock_tt),
+      ) {
+        Some(outs) =>
+          return settle_fresh_outcomes(
+            outs, state.my_fresh, state.opp_fresh, my_action, opp_action,
+          )
+        None => ()
+      }
       let attacker_burn = if attacker_is_me {
         is_burned(state.my_status[state.my_active])
       } else {
@@ -1681,7 +2355,12 @@ pub fn transition_with_cache(
       )
       apply_damage_variants_fanout(
         base_state,
-        outcomes,
+        scale_two_turn_outcomes(
+          outcomes,
+          used_move.name,
+          base_state.weather,
+          charged_vanish_name(def_team_tt, target_slot, def_lock_tt),
+        ),
         attacker_is_me~,
         attacker_active=attacker_slot,
         defender_active=target_slot,
@@ -1785,20 +2464,49 @@ fn attempt_accuracy(
     state.my_active
   }
   let atk_trigger = attacker_mega_trigger || is_mega_action(action)
+  // 交代先がトレースのときだけ、命中判定の前にコピー後の特性を見せる。
+  // それ以外は defender_team と同じ参照。
+  let (atk_traced, atk_megaed, def_megaed) = if attacker_is_me {
+    (state.my_traced, state.my_megaed, state.opp_megaed)
+  } else {
+    (state.opp_traced, state.opp_megaed, state.my_megaed)
+  }
+  let stayer_ability = traced_slot_ability(
+    attacker_team,
+    attacker_active,
+    atk_megaed,
+    atk_traced,
+    mega_now=atk_trigger,
+  )
+  let def_mega = slot_mega_for_hit(def_megaed, defender_active, defender_mega_trigger)
+  let defender_team = if defender_switch_slot >= 0 {
+    preview_incoming_trace(
+      defender_team, defender_active, def_mega, stayer_ability,
+    )
+  } else {
+    defender_team
+  }
   let skips = match action {
     Switch(_) => false
-    UseMove(mi) | Mega(mi) =>
-      move_skips_accuracy(
-        state,
-        attacker_is_me,
-        attacker_active,
-        defender_active,
-        attacker_team,
-        defender_team,
-        attacker_team[attacker_active].moves[mi],
-        atk_trigger,
-        defender_mega_trigger,
-      )
+    UseMove(mi) | Mega(mi) => {
+      let mv = attacker_team[attacker_active].moves[mi]
+      let lock = if attacker_is_me { state.my_two_turn } else { state.opp_two_turn }
+      if two_turn_is_charging(mv.name, state.weather, lock, mi) {
+        true
+      } else {
+        move_skips_accuracy(
+          state,
+          attacker_is_me,
+          attacker_active,
+          defender_active,
+          attacker_team,
+          defender_team,
+          mv,
+          atk_trigger,
+          defender_mega_trigger,
+        )
+      }
+    }
   }
   if skips {
     100
@@ -1872,6 +2580,36 @@ fn pass_turn_state(
     opp_disguise_busted: state.opp_disguise_busted.copy(),
     my_flinched: state.my_flinched,
     opp_flinched: state.opp_flinched,
+    my_confusion: state.my_confusion,
+    opp_confusion: state.opp_confusion,
+    my_attract: state.my_attract,
+    opp_attract: state.opp_attract,
+    my_bind: state.my_bind,
+    opp_bind: state.opp_bind,
+    my_choice: state.my_choice,
+    opp_choice: state.opp_choice,
+    my_two_turn: state.my_two_turn,
+    opp_two_turn: state.opp_two_turn,
+    my_stall: state.my_stall,
+    opp_stall: state.opp_stall,
+    my_protect: state.my_protect,
+    opp_protect: state.opp_protect,
+    my_reflect: state.my_reflect,
+    opp_reflect: state.opp_reflect,
+    my_light: state.my_light,
+    opp_light: state.opp_light,
+    my_aurora: state.my_aurora,
+    opp_aurora: state.opp_aurora,
+    my_stealth: state.my_stealth,
+    opp_stealth: state.opp_stealth,
+    my_spikes: state.my_spikes,
+    opp_spikes: state.opp_spikes,
+    my_toxic: state.my_toxic,
+    opp_toxic: state.opp_toxic,
+    my_web: state.my_web,
+    opp_web: state.opp_web,
+    my_perish: state.my_perish,
+    opp_perish: state.opp_perish,
     my_fresh: state.my_fresh,
     opp_fresh: state.opp_fresh,
     my_moves_used: state.my_moves_used.copy(),
@@ -1888,6 +2626,8 @@ fn pass_turn_state(
     field_turns_left: state.field_turns_left,
     my_flash_fire: state.my_flash_fire.copy(),
     opp_flash_fire: state.opp_flash_fire.copy(),
+    my_traced: state.my_traced.copy(),
+    opp_traced: state.opp_traced.copy(),
     turn: state.turn + 1,
   }
 }
@@ -1916,6 +2656,20 @@ fn turn_start_mega(
   let opp_megaed = state.opp_megaed.copy()
   let my_protean_locked = state.my_protean_locked.copy()
   let opp_protean_locked = state.opp_protean_locked.copy()
+  let my_traced = if my_trigger && state.my_traced.length() > 0 {
+    let t = state.my_traced.copy()
+    clear_traced_slot(t, state.my_active)
+    t
+  } else {
+    state.my_traced
+  }
+  let opp_traced = if opp_trigger && state.opp_traced.length() > 0 {
+    let t = state.opp_traced.copy()
+    clear_traced_slot(t, state.opp_active)
+    t
+  } else {
+    state.opp_traced
+  }
   let my_hps = state.my_hps.copy()
   let opp_hps = state.opp_hps.copy()
   let my_ranks = state.my_ranks.copy()
@@ -1960,6 +2714,8 @@ fn turn_start_mega(
     opp_protean_locked,
     my_item_consumed,
     opp_item_consumed,
+    my_traced,
+    opp_traced,
   }
 }
 
@@ -1998,6 +2754,16 @@ pub fn attempt_turn_with_cache(
   // 命中判定はメガフラグを書く前。このターンの Mega を実効特性・タイプへ渡す。
   let my_mega_trigger = is_mega_action(my_action)
   let opp_mega_trigger = is_mega_action(opp_action)
+  // トレースが無ければ同じ参照。遷移には素の team を渡し、view を base にしない
+  // （クリア後にコピー特性が combatant 側へ残る）。
+  let my_team_base = my_team
+  let opp_team_base = opp_team
+  let my_team = overlay_except_mega_trigger(
+    my_team_base, state.my_traced, state.my_megaed, state.my_active, my_mega_trigger,
+  )
+  let opp_team = overlay_except_mega_trigger(
+    opp_team_base, state.opp_traced, state.opp_megaed, state.opp_active, opp_mega_trigger,
+  )
   let my_acc = attempt_accuracy(
     state, my_action, true, my_team, opp_team,
     attacker_mega_trigger=my_mega_trigger,
@@ -2127,6 +2893,36 @@ pub fn attempt_turn_with_cache(
         opp_disguise_busted: state.opp_disguise_busted,
         my_flinched: state.my_flinched,
         opp_flinched: state.opp_flinched,
+        my_confusion: state.my_confusion,
+        opp_confusion: state.opp_confusion,
+        my_attract: state.my_attract,
+        opp_attract: state.opp_attract,
+        my_bind: state.my_bind,
+        opp_bind: state.opp_bind,
+        my_choice: state.my_choice,
+        opp_choice: state.opp_choice,
+        my_two_turn: state.my_two_turn,
+        opp_two_turn: state.opp_two_turn,
+        my_stall: state.my_stall,
+        opp_stall: state.opp_stall,
+        my_protect: state.my_protect,
+        opp_protect: state.opp_protect,
+        my_reflect: state.my_reflect,
+        opp_reflect: state.opp_reflect,
+        my_light: state.my_light,
+        opp_light: state.opp_light,
+        my_aurora: state.my_aurora,
+        opp_aurora: state.opp_aurora,
+        my_stealth: state.my_stealth,
+        opp_stealth: state.opp_stealth,
+        my_spikes: state.my_spikes,
+        opp_spikes: state.opp_spikes,
+        my_toxic: state.my_toxic,
+        opp_toxic: state.opp_toxic,
+        my_web: state.my_web,
+        opp_web: state.opp_web,
+        my_perish: state.my_perish,
+        opp_perish: state.opp_perish,
         my_fresh: state.my_fresh,
         opp_fresh: state.opp_fresh,
         my_moves_used: state.my_moves_used,
@@ -2143,6 +2939,8 @@ pub fn attempt_turn_with_cache(
         field_turns_left: state.field_turns_left,
         my_flash_fire: state.my_flash_fire.copy(),
         opp_flash_fire: state.opp_flash_fire.copy(),
+        my_traced: state.my_traced,
+        opp_traced: state.opp_traced,
         turn: state.turn,
       }
       // メガ進化はターン頭に起きる。両者行動の枝は transition_with_cache が適用するので
@@ -2150,7 +2948,7 @@ pub fn attempt_turn_with_cache(
       let mega_pre = if ma.acts && oa.acts {
         pre_state
       } else {
-        turn_start_mega(pre_state, ma.action, oa.action, my_team, opp_team)
+        turn_start_mega(pre_state, ma.action, oa.action, my_team_base, opp_team_base)
       }
       // 崩れ技 / てっていこうせん の外れ (`SideAttempt.miss`) は使用者の HP 消費を含むので専用経路へ。
       let crash_miss = attempt_has_miss_self_loss(
@@ -2169,19 +2967,19 @@ pub fn attempt_turn_with_cache(
             mega_pre,
             ma.action,
             oa.action,
-            my_team,
-            opp_team,
+            my_team_base,
+            opp_team_base,
             dmg_cache,
             my_pending=ma_pend,
             opp_pending=oa_pend,
           )
         (true, false, false) =>
           partial_act_with_miss_protean(
-            mega_pre, ma, oa, true, my_team, opp_team, dmg_cache,
+            mega_pre, ma, oa, true, my_team_base, opp_team_base, dmg_cache,
           )
         (false, true, false) =>
           partial_act_with_miss_protean(
-            mega_pre, ma, oa, false, my_team, opp_team, dmg_cache,
+            mega_pre, ma, oa, false, my_team_base, opp_team_base, dmg_cache,
           )
         (false, false, false) => {
           let s0 = pass_turn_state(mega_pre, ma.post_status, oa.post_status)
@@ -2214,14 +3012,44 @@ pub fn attempt_turn_with_cache(
           state.opp_active,
           state.opp_must_recharge[state.opp_active],
         )
-        let ns = apply_eot(ns_recharge_cleared, my_team, opp_team)
+        let ns = apply_eot(
+          ns_recharge_cleared,
+          overlay_traced_team(
+            my_team_base,
+            ns_recharge_cleared.my_traced,
+            ns_recharge_cleared.my_megaed,
+          ),
+          overlay_traced_team(
+            opp_team_base,
+            ns_recharge_cleared.opp_traced,
+            ns_recharge_cleared.opp_megaed,
+          ),
+        )
         // 選んだ行動で fresh を更新する。技がひるみ・眠り・まひ・外れで止まっても
         // UseMove / Mega は消費する (Showdown は runMove の入口で数える)。
         // transition 側が先に同じ開始値から決めていても結果は同じ。
         let settled = with_turn_fresh(
           ns, state.my_fresh, state.opp_fresh, my_action, opp_action,
         )
-        results.push((joint * p, settled))
+        // こだわりスカーフの固定。スカーフ以外で前後が -1 なら同じ state。
+        // リチャージはターン開始のフラグを見る (clear 後の結果は false)。
+        let locked = apply_choice_locks(
+          settled,
+          state.my_choice,
+          state.opp_choice,
+          my_action,
+          opp_action,
+          my_team_base,
+          opp_team_base,
+          state.my_must_recharge[state.my_active],
+          state.opp_must_recharge[state.opp_active],
+        )
+        let finished = settle_protect(
+          settle_interrupted_two_turn(
+            locked, state.my_two_turn, state.opp_two_turn,
+          ),
+        )
+        results.push((joint * p, finished))
       }
   }
   results
@@ -2282,6 +3110,57 @@ fn partial_act_with_miss_protean(
   match missed_move_of(idle, idle_team, idle_active) {
     None => act(state)
     Some(mv) => {
+      // 壁が無い、または壊す技でないときは下の既存の Protean 経路のまま。
+      if breaks_screens(mv.name) &&
+        state_defender_has_screen(state, idle_is_me) {
+        let pre = fn(s : SwitchingGameState) -> SwitchingGameState {
+          let typed = if protean_miss_would_lock(
+            s, idle_is_me, idle_active, idle_team, mv,
+          ) {
+            with_protean_on_use_state(s, idle_is_me, idle_active, idle_team, mv)
+          } else {
+            s
+          }
+          shatter_defender_state(typed, idle_is_me, mv)
+        }
+        let post = fn(outs : Array[(Double, SwitchingGameState)]) -> Array[(Double, SwitchingGameState)] {
+          let next : Array[(Double, SwitchingGameState)] = []
+          for out in outs {
+            let typed = if protean_miss_would_lock(
+              out.1, idle_is_me, idle_active, idle_team, mv,
+            ) {
+              with_protean_on_use_state(
+                out.1, idle_is_me, idle_active, idle_team, mv,
+              )
+            } else {
+              out.1
+            }
+            next.push((out.0, shatter_defender_state(typed, idle_is_me, mv)))
+          }
+          next
+        }
+        let missed_first = match actor_action {
+          Switch(_) => -1
+          _ => {
+            let sign = attempt_turn_sign(state, ma, oa, my_team, opp_team)
+            if idle_is_me { sign } else { -sign }
+          }
+        }
+        if missed_first > 0 {
+          return act(pre(state))
+        }
+        if missed_first < 0 {
+          return post(act(state))
+        }
+        let outs : Array[(Double, SwitchingGameState)] = []
+        for x in act(pre(state)) {
+          outs.push((0.5 * x.0, x.1))
+        }
+        for x in post(act(state)) {
+          outs.push((0.5 * x.0, x.1))
+        }
+        return outs
+      }
       if !protean_miss_would_lock(
         state, idle_is_me, idle_active, idle_team, mv,
       ) {
@@ -2365,6 +3244,12 @@ fn partial_act_outcomes(
   let opp_protean_locked = state.opp_protean_locked.copy()
   let my_flash_fire = state.my_flash_fire.copy()
   let opp_flash_fire = state.opp_flash_fire.copy()
+  let my_traced = state.my_traced.copy()
+  let opp_traced = state.opp_traced.copy()
+  let my_team_base = my_team
+  let opp_team_base = opp_team
+  let mut my_team = overlay_traced_team(my_team_base, my_traced, my_megaed)
+  let mut opp_team = overlay_traced_team(opp_team_base, opp_traced, opp_megaed)
   let mut my_active = state.my_active
   let mut opp_active = state.opp_active
   let mut my_mega_used = state.my_mega_used
@@ -2375,6 +3260,8 @@ fn partial_act_outcomes(
   let mut attack_event : (Bool, Int, @model.Move, Int)? = None
   // P5 (#97): pre-damage defender HP — see transition_with_cache for rationale.
   let mut pre_dmg_defender_hp : Int = 0
+  let mut my_toxic_now = state.my_toxic
+  let mut opp_toxic_now = state.opp_toxic
   match (me_is_actor, core) {
     (true, Switch(i)) => {
       my_active = i
@@ -2389,21 +3276,34 @@ fn partial_act_outcomes(
         my_protean_locked[state.my_active] = ""
       }
       clear_flash_fire_slot(my_flash_fire, state.my_active)
+      clear_traced_slot(my_traced, state.my_active)
       // 再生力: 自分の出ていく slot。相手が skip でも交代で回復する。
       apply_regenerator_switch_out(
         my_team, state.my_active, my_megaed, my_hps,
       )
-      // 登場時いかく: 相手が skip でも交代登場で発動する。
-      apply_intimidate_entry(
-        my_team,
-        i,
-        my_megaed,
-        my_ranks,
-        opp_team,
-        state.opp_active,
-        opp_megaed,
-        opp_ranks,
+      let (tx, dead) = note_switch_hazards(
+        my_team, i, my_megaed, my_hps, my_status_copy, my_ranks,
+        state.my_stealth, state.my_spikes, my_toxic_now, state.my_web, state.weather,
       )
+      my_toxic_now = tx
+      // 層 0 では dead は false。ひんしの登場はいかくを撃たない。
+      if !dead {
+        // 登場時いかく: 相手が skip でも交代登場で発動する。
+        apply_intimidate_entry(
+          my_team,
+          i,
+          my_megaed,
+          my_ranks,
+          opp_team,
+          state.opp_active,
+          opp_megaed,
+          opp_ranks,
+        )
+        apply_trace_after_switch(
+          my_team_base, i, my_megaed, my_traced, my_ranks,
+          opp_team_base, state.opp_active, opp_megaed, opp_traced, opp_ranks,
+        )
+      }
     }
     (false, Switch(j)) => {
       opp_active = j
@@ -2418,21 +3318,33 @@ fn partial_act_outcomes(
         opp_protean_locked[state.opp_active] = ""
       }
       clear_flash_fire_slot(opp_flash_fire, state.opp_active)
+      clear_traced_slot(opp_traced, state.opp_active)
       // 再生力: 相手の出ていく slot。自分が skip でも交代で回復する。
       apply_regenerator_switch_out(
         opp_team, state.opp_active, opp_megaed, opp_hps,
       )
-      // 登場時いかく: 相手が skip でも交代登場で発動する。
-      apply_intimidate_entry(
-        opp_team,
-        j,
-        opp_megaed,
-        opp_ranks,
-        my_team,
-        state.my_active,
-        my_megaed,
-        my_ranks,
+      let (tx, dead) = note_switch_hazards(
+        opp_team, j, opp_megaed, opp_hps, opp_status_copy, opp_ranks,
+        state.opp_stealth, state.opp_spikes, opp_toxic_now, state.opp_web, state.weather,
       )
+      opp_toxic_now = tx
+      if !dead {
+        // 登場時いかく: 相手が skip でも交代登場で発動する。
+        apply_intimidate_entry(
+          opp_team,
+          j,
+          opp_megaed,
+          opp_ranks,
+          my_team,
+          state.my_active,
+          my_megaed,
+          my_ranks,
+        )
+        apply_trace_after_switch(
+          opp_team_base, j, opp_megaed, opp_traced, opp_ranks,
+          my_team_base, state.my_active, my_megaed, my_traced, my_ranks,
+        )
+      }
     }
     (true, UseMove(mi)) => {
       if mega_trigger {
@@ -2442,6 +3354,7 @@ fn partial_act_outcomes(
         if state.my_active < my_protean_locked.length() {
           my_protean_locked[state.my_active] = ""
         }
+        clear_traced_slot(my_traced, state.my_active)
       }
       // Phase 2-E (#91): damage application + post-hit effects + 4 fanout
       // are handled per-variant in the Some(...) arm via
@@ -2461,6 +3374,7 @@ fn partial_act_outcomes(
         if state.opp_active < opp_protean_locked.length() {
           opp_protean_locked[state.opp_active] = ""
         }
+        clear_traced_slot(opp_traced, state.opp_active)
       }
       // Phase 2-E (#91): see (true, UseMove) for rationale.
       pre_dmg_defender_hp = my_hps[state.my_active]
@@ -2471,6 +3385,8 @@ fn partial_act_outcomes(
     }
     (_, _) => ()
   }
+  my_team = overlay_traced_team(my_team_base, my_traced, my_megaed)
+  opp_team = overlay_traced_team(opp_team_base, opp_traced, opp_megaed)
   // しろいハーブ: 登場時いかく / メガ進化の直後に両 active を判定する (transition_with_cache
   // と同じ位置。ここでは技は撃たれないので、登場・メガの後で判定すれば各判定点を覆う)。
   apply_held_item_stat_reset_pair(
@@ -2500,6 +3416,36 @@ fn partial_act_outcomes(
     opp_disguise_busted: state.opp_disguise_busted.copy(),
     my_flinched: state.my_flinched,
     opp_flinched: state.opp_flinched,
+    my_confusion: state.my_confusion,
+    opp_confusion: state.opp_confusion,
+    my_attract: state.my_attract,
+    opp_attract: state.opp_attract,
+    my_bind: state.my_bind,
+    opp_bind: state.opp_bind,
+    my_choice: state.my_choice,
+    opp_choice: state.opp_choice,
+    my_two_turn: state.my_two_turn,
+    opp_two_turn: state.opp_two_turn,
+    my_stall: state.my_stall,
+    opp_stall: state.opp_stall,
+    my_protect: state.my_protect,
+    opp_protect: state.opp_protect,
+    my_reflect: state.my_reflect,
+    opp_reflect: state.opp_reflect,
+    my_light: state.my_light,
+    opp_light: state.opp_light,
+    my_aurora: state.my_aurora,
+    opp_aurora: state.opp_aurora,
+    my_stealth: state.my_stealth,
+    opp_stealth: state.opp_stealth,
+    my_spikes: state.my_spikes,
+    opp_spikes: state.opp_spikes,
+    my_toxic: my_toxic_now,
+    opp_toxic: opp_toxic_now,
+    my_web: state.my_web,
+    opp_web: state.opp_web,
+    my_perish: state.my_perish,
+    opp_perish: state.opp_perish,
     my_fresh: state.my_fresh,
     opp_fresh: state.opp_fresh,
     my_moves_used,
@@ -2516,12 +3462,47 @@ fn partial_act_outcomes(
     field_turns_left: state.field_turns_left,
     my_flash_fire,
     opp_flash_fire,
+    my_traced,
+    opp_traced,
     turn: state.turn + 1,
   }
   match attack_event {
     None => [(1.0, base_state)]
     Some((attacker_is_me, target_slot, used_move, mv_idx)) => {
       let attacker_slot = target_active(base_state, attacker_is_me)
+      let atk_team_tt = if attacker_is_me { my_team } else { opp_team }
+      let def_team_tt = if attacker_is_me { opp_team } else { my_team }
+      let atk_lock_tt = if attacker_is_me {
+        state.my_two_turn
+      } else {
+        state.opp_two_turn
+      }
+      let def_lock_tt = if attacker_is_me {
+        state.opp_two_turn
+      } else {
+        state.my_two_turn
+      }
+      let atk_mega_tt = if attacker_is_me {
+        base_state.my_megaed[state.my_active]
+      } else {
+        base_state.opp_megaed[state.opp_active]
+      }
+      let base_state = match gate_two_turn_attack(
+          base_state,
+          attacker_is_me,
+          attacker_slot,
+          target_slot,
+          used_move,
+          mv_idx,
+          atk_team_tt,
+          def_team_tt,
+          atk_mega_tt,
+          atk_lock_tt,
+          def_lock_tt,
+        ) {
+        TwoTurnStop(st) => return [(1.0, st)]
+        TwoTurnGo(st) => st
+      }
       let attacker_ranks = if attacker_is_me {
         base_state.my_ranks
       } else {
@@ -2543,6 +3524,11 @@ fn partial_act_outcomes(
         base_state.opp_megaed[target_slot]
       } else {
         base_state.my_megaed[target_slot]
+      }
+      if is_protect_move(used_move.name) {
+        return protect_use_outcomes(
+          base_state, attacker_is_me, attacker_slot, attacker_team, used_move,
+        )
       }
       // Stage G-3: partial-act (相手が para/sleep/miss で skip) でも actor の
       // priority 技は Psychic 下の grounded defender に当たってはならない。
@@ -2616,6 +3602,19 @@ fn partial_act_outcomes(
         foe_hp_partial,
       ) {
         Some(st) => return [(1.0, st)]
+        None => ()
+      }
+      match perish_song_or_none(
+        base_state,
+        attacker_is_me,
+        attacker_slot,
+        target_slot,
+        attacker_team,
+        defender_team_eff,
+        used_move,
+        charged_vanish_name(def_team_tt, target_slot, def_lock_tt),
+      ) {
+        Some(outs) => return outs
         None => ()
       }
       let attacker_burn = if attacker_is_me {
@@ -2692,7 +3691,12 @@ fn partial_act_outcomes(
       )
       apply_damage_variants_fanout(
         base_state,
-        outcomes,
+        scale_two_turn_outcomes(
+          outcomes,
+          used_move.name,
+          base_state.weather,
+          charged_vanish_name(def_team_tt, target_slot, def_lock_tt),
+        ),
         attacker_is_me~,
         attacker_active=attacker_slot,
         defender_active=target_slot,
@@ -2869,6 +3873,19 @@ pub fn value(
     state.my_mega_used,
     must_recharge=state.my_must_recharge[state.my_active],
     moves_used=state.my_moves_used,
+    can_switch=bind_switch_free(
+      state.my_bind,
+      my_team[state.my_active],
+      state.my_active < state.my_megaed.length() &&
+      state.my_megaed[state.my_active],
+      protean_locked_of(state, true, state.my_active),
+    ),
+    choice_lock=effective_choice_lock(
+      my_team[state.my_active].item,
+      slot_flag(state.my_item_consumed, state.my_active),
+      state.my_choice,
+    ),
+    two_turn_lock=state.my_two_turn,
   )
   let actions_opp = alive_actions(
     state.opp_active,
@@ -2877,6 +3894,19 @@ pub fn value(
     state.opp_mega_used,
     must_recharge=state.opp_must_recharge[state.opp_active],
     moves_used=state.opp_moves_used,
+    can_switch=bind_switch_free(
+      state.opp_bind,
+      opp_team[state.opp_active],
+      state.opp_active < state.opp_megaed.length() &&
+      state.opp_megaed[state.opp_active],
+      protean_locked_of(state, false, state.opp_active),
+    ),
+    choice_lock=effective_choice_lock(
+      opp_team[state.opp_active].item,
+      slot_flag(state.opp_item_consumed, state.opp_active),
+      state.opp_choice,
+    ),
+    two_turn_lock=state.opp_two_turn,
   )
   if actions_me.length() == 0 {
     return -1.0
@@ -3108,6 +4138,36 @@ pub fn switching_game_winrate_stats(
     opp_disguise_busted: Array::make(opp_team.length(), false),
     my_flinched: false,
     opp_flinched: false,
+    my_confusion: 0,
+    opp_confusion: 0,
+    my_attract: 0,
+    opp_attract: 0,
+    my_bind: 0,
+    opp_bind: 0,
+    my_choice: -1,
+    opp_choice: -1,
+    my_two_turn: -1,
+    opp_two_turn: -1,
+    my_stall: 0,
+    opp_stall: 0,
+    my_protect: 0,
+    opp_protect: 0,
+    my_reflect: 0,
+    opp_reflect: 0,
+    my_light: 0,
+    opp_light: 0,
+    my_aurora: 0,
+    opp_aurora: 0,
+    my_stealth: 0,
+    opp_stealth: 0,
+    my_spikes: 0,
+    opp_spikes: 0,
+    my_toxic: 0,
+    opp_toxic: 0,
+    my_web: 0,
+    opp_web: 0,
+    my_perish: 0,
+    opp_perish: 0,
     // 省略時は None。バトル開始のリードで ねこだまし / であいがしら を撃たせるときは Some(true)。
     my_fresh: my_fresh,
     opp_fresh: opp_fresh,
@@ -3125,30 +4185,70 @@ pub fn switching_game_winrate_stats(
     field_turns_left: 0,
     my_flash_fire: Array::make(my_team.length(), false),
     opp_flash_fire: Array::make(opp_team.length(), false),
+    my_traced: Array::make(my_team.length(), ""),
+    opp_traced: Array::make(opp_team.length(), ""),
     turn: 0,
   }
   // 登場時いかく: 先発 lead 同士 (双方 slot 0、megaed 全 false)。再帰前なので
-  // state の rank 配列を直接 mutate してよい。
-  apply_intimidate_entry(
-    my_team,
-    0,
-    state.my_megaed,
-    state.my_ranks,
-    opp_team,
-    0,
-    state.opp_megaed,
-    state.opp_ranks,
-  )
-  apply_intimidate_entry(
-    opp_team,
-    0,
-    state.opp_megaed,
-    state.opp_ranks,
-    my_team,
-    0,
-    state.my_megaed,
-    state.my_ranks,
-  )
+  // state の rank 配列を直接 mutate してよい。どちらもトレースでないときは
+  // 下の 2 呼び出しが従来どおり自分→相手の順。
+  match resolve_trace_entries(
+    my_team, 0, state.my_megaed, state.my_status, state.my_ranks, state.my_traced,
+    opp_team, 0, state.opp_megaed, state.opp_status, state.opp_ranks, state.opp_traced,
+  ) {
+    None => {
+      apply_intimidate_entry(
+        my_team, 0, state.my_megaed, state.my_ranks,
+        opp_team, 0, state.opp_megaed, state.opp_ranks,
+      )
+      apply_intimidate_entry(
+        opp_team, 0, state.opp_megaed, state.opp_ranks,
+        my_team, 0, state.my_megaed, state.my_ranks,
+      )
+    }
+    Some(snaps) =>
+      if snaps.length() >= 2 {
+        let cache : @hashmap.HashMap[SwitchingGameState, Double] = @hashmap.HashMap([])
+        let stats = new_stats_with_progress(progress, dp_log_every)
+        let dmg_cache = new_damage_cache(disk~)
+        let mut v = 0.0
+        for snap in snaps {
+          let my_ranks = state.my_ranks.copy()
+          let opp_ranks = state.opp_ranks.copy()
+          let my_traced = state.my_traced.copy()
+          let opp_traced = state.opp_traced.copy()
+          let my_hps = state.my_hps.copy()
+          let opp_hps = state.opp_hps.copy()
+          let my_item = state.my_item_consumed.copy()
+          let opp_item = state.opp_item_consumed.copy()
+          install_trace_snap(snap, my_ranks, opp_ranks, my_traced, opp_traced)
+          apply_held_item_stat_reset_pair(
+            my_team, 0, my_hps, my_ranks, my_item,
+            opp_team, 0, opp_hps, opp_ranks, opp_item,
+          )
+          let branched = {
+            ..state,
+            my_ranks,
+            opp_ranks,
+            my_traced,
+            opp_traced,
+            my_hps,
+            opp_hps,
+            my_item_consumed: my_item,
+            opp_item_consumed: opp_item,
+          }
+          v = v + snap.prob * value(
+            branched, my_team, opp_team, turn_limit, cache, stats, dmg_cache,
+          )
+        }
+        stats.cached_states = cache.length()
+        return (v, stats, dmg_cache)
+      } else {
+        install_trace_snap(
+          snaps[0], state.my_ranks, state.opp_ranks, state.my_traced, state.opp_traced,
+        )
+      }
+  }
   // しろいハーブ: 先発の登場時いかく直後に両 lead を判定する (rank 配列は state 直書き)。
   apply_held_item_stat_reset_pair(
     my_team, 0, state.my_hps, state.my_ranks, state.my_item_consumed,
@@ -3186,10 +4286,22 @@ pub fn alive_actions(
   mega_used : Bool,
   must_recharge? : Bool = false,
   moves_used? : Array[Int] = [],
+  can_switch? : Bool = true,
+  choice_lock? : Int = -1,
+  two_turn_lock? : Int = -1,
 ) -> Array[ActionKind] {
   let active_alive = hps[active] > 0
   if must_recharge && active_alive {
     return [UseMove(0)]
+  }
+  // 溜め中は同じ技だけ。-1 のときはこの枝に入らず、下の行動列は従来どおり。
+  // ひんしのときはここに入らず、下の強制交代が残る。
+  if two_turn_lock >= 0 && active_alive && two_turn_lock < team[active].moves.length() {
+    let out : Array[ActionKind] = [UseMove(two_turn_lock)]
+    if can_mega(active, hps, team, mega_used) {
+      out.push(Mega(two_turn_lock))
+    }
+    return out
   }
   // とっておき (Last Resort) のフィルタ用に slot ごとの mask を取得。
   // 旧テスト fixture など length 0 の untracked 入力は 0 扱いで
@@ -3208,6 +4320,10 @@ pub fn alive_actions(
       if last_resort_barred(moves, i, used_for_slot) {
         continue
       }
+      // スカーフ固定。-1 のときは条件が偽で、push 順は従来どおり。
+      if choice_lock >= 0 && i != choice_lock {
+        continue
+      }
       out.push(UseMove(i))
     }
   }
@@ -3216,12 +4332,19 @@ pub fn alive_actions(
       if last_resort_barred(moves, i, used_for_slot) {
         continue
       }
+      if choice_lock >= 0 && i != choice_lock {
+        continue
+      }
       out.push(Mega(i))
     }
   }
-  for i in 0..<hps.length() {
-    if i != active && hps[i] > 0 {
-      out.push(Switch(i))
+  // バインド中の生存アクティブは交代できない。ひんしの強制交代は残す。
+  // `can_switch` の既定 true は、バインドが 0 の呼び出しと同じ行動列になる。
+  if !active_alive || can_switch {
+    for i in 0..<hps.length() {
+      if i != active && hps[i] > 0 {
+        out.push(Switch(i))
+      }
     }
   }
   out

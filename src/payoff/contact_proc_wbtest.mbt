@@ -43,6 +43,7 @@ fn cp_combatant(
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
   }
 }
 
@@ -77,6 +78,36 @@ fn cp_state() -> SwitchingGameState {
     opp_disguise_busted: [false, false, false],
     my_flinched: false,
     opp_flinched: false,
+    my_confusion: 0,
+    opp_confusion: 0,
+    my_attract: 0,
+    opp_attract: 0,
+    my_bind: 0,
+    opp_bind: 0,
+    my_choice: -1,
+    opp_choice: -1,
+    my_two_turn: -1,
+    opp_two_turn: -1,
+    my_stall: 0,
+    opp_stall: 0,
+    my_protect: 0,
+    opp_protect: 0,
+    my_reflect: 0,
+    opp_reflect: 0,
+    my_light: 0,
+    opp_light: 0,
+    my_aurora: 0,
+    opp_aurora: 0,
+    my_stealth: 0,
+    opp_stealth: 0,
+    my_spikes: 0,
+    opp_spikes: 0,
+    my_toxic: 0,
+    opp_toxic: 0,
+    my_web: 0,
+    opp_web: 0,
+    my_perish: 0,
+    opp_perish: 0,
     my_fresh: None,
     opp_fresh: None,
     my_moves_used: [],
@@ -93,6 +124,8 @@ fn cp_state() -> SwitchingGameState {
     field_turns_left: 0,
     my_flash_fire: [],
     opp_flash_fire: [],
+    my_traced: [],
+    opp_traced: [],
     turn: 0,
   }
 }
@@ -118,6 +151,7 @@ fn cp_move(name : String) -> @model.Move {
     weather_set: None,
     field_set: None,
     flinch_chance: 0,
+    confusion_chance: 0,
   }
 }
 
@@ -267,6 +301,7 @@ fn cp_multihit_move(name : String) -> @model.Move {
     weather_set: None,
     field_set: None,
     flinch_chance: 0,
+    confusion_chance: 0,
   }
 }
 

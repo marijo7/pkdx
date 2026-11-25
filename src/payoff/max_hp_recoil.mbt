@@ -11,7 +11,7 @@
 /// - 外れ / 免疫 (`MoveFail`): 対象が生存していること (対象不在なら
 ///   `battle-actions.ts` の `!target` / `!targets.length` で早期 return し
 ///   `MoveFail` に届かない)。
-/// Protect 系はモデルしていない (payoff 層に Protect 無し)。
+/// 守るで防がれたときも、対象が生存していれば反動する (`protect_blocked_state`)。
 ///
 /// マジックガード: 技以外のダメージを受けない (Champions `tokuseiinfo_syn.json:3442`)。
 /// Showdown でも `magicguard.onDamage` が `effect.effectType !== 'Move'` を弾く
@@ -81,7 +81,7 @@ fn with_max_hp_recoil(
 
 ///|
 /// MC: 使用者 HP 配列 `attacker_hps[attacker_active]` に最大 HP の 1/2 反動を
-/// in-place で適用する (MC は mega を未モデルなので raw combatant を読む)。
+/// in-place で適用する (MC は書き戻し後の raw combatant を読む)。
 fn team_apply_max_hp_recoil(
   attacker_hps : Array[Int],
   attacker_active : Int,

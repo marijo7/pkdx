@@ -75,6 +75,7 @@ fn mk_combatant(
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
   }
 }
 
@@ -267,6 +268,7 @@ test "team_apply_post_hit + tick_and_fire_wish_inplace: Wish heals max/2 2 EOT l
     weather_set: None,
     field_set: None,
     flinch_chance: 0,
+    confusion_chance: 0,
   }
   let dummy_combatant : Combatant = {
     pokemon: wisher_p,
@@ -280,6 +282,7 @@ test "team_apply_post_hit + tick_and_fire_wish_inplace: Wish heals max/2 2 EOT l
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
   }
   let attacker_hps = [200]
   let attacker_ranks = [0, 0, 0, 0, 0]

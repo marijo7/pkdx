@@ -5,9 +5,9 @@
 ///
 /// Returned value is in `[-1, +1]` (own-side utility): +1 = own sweeps,
 /// -1 = own swept, otherwise the HP-ratio difference clamped to that range
-/// when the rollout hits `turn_limit`. Mega evolution is intentionally
-/// ignored — this is a rough screening pass; precise refinement is the
-/// job of the SwitchingGame DP downstream.
+/// when the rollout hits `turn_limit`. Mega evolution uses the same rules as
+/// SwitchingGame: once per side, before the move, on the post-mega species.
+/// The rollout only adds a mega action when `can_mega` is true.
 
 ///|
 /// Switch hysteresis threshold: only switch when the best alternative slot's
@@ -34,10 +34,15 @@ fn best_expected_damage(
   atk_hp? : Int = 0,
   atk_max_hp? : Int = 0,
   atk_flash_fire? : Bool = false,
+  only_move? : Int = -1,
+  def_reflect? : Int = 0,
+  def_light? : Int = 0,
+  def_aurora? : Int = 0,
 ) -> Double {
   // Stage 7 (Protean / Libero MC parity): override attacker / defender combatant
-  // 経由で Protean ロックを適用する。MC は mega を未モデルなので is_mega=false
-  // 固定で DP 側 `effective_combatant` を再利用する (SSoT 共有)。`protean_locked`
+  // 経由で Protean ロックを適用する。メガ評価は呼び出し側が flatten 済みの
+  // combatant を渡すので、ここは is_mega=false のまま `effective_combatant` を
+  // 再利用する (SSoT)。`protean_locked`
   // が "" のときは override 無し (= 元 combatant そのまま、bit-exact)。
   // `protean_consumed = (locked != "")` を build_input_with_ranks に渡し、ロック中は
   // engine の Protean STAB gate を止める (override 済み type1 で通常 STAB 経路を
@@ -56,6 +61,9 @@ fn best_expected_damage(
   let atk_consumed = atk_protean_locked != ""
   let mut best = 0.0
   for i in 0..<atk.moves.length() {
+    if only_move >= 0 && i != only_move {
+      continue
+    }
     let mv = atk.moves[i]
     if mv.power <= 0 {
       continue
@@ -85,6 +93,9 @@ fn best_expected_damage(
       @model.Status => 0
     }
     let atk_for_calc = attacker_for_flash_fire(atk_eff, mv, weather, atk_flash_fire)
+    let hit_wall = screen_wall(
+      def_reflect, def_light, def_aurora, mv.category, atk.ability, mv.name,
+    )
     let r = @damage.calc_damage(
       build_input_with_ranks(
         atk_for_calc,
@@ -95,6 +106,7 @@ fn best_expected_damage(
         weather~,
         field~,
         protean_consumed=atk_consumed,
+        wall=hit_wall,
       ),
     )
     // ばけのかわ (Disguise) greedy コヒーレンス: defender が intact な ばけのかわ
@@ -125,12 +137,208 @@ fn best_expected_damage(
 }
 
 ///|
-/// Team action chosen for one rollout turn: `UseMove(mv_idx)` or
-/// `Switch(slot_idx)`. Simpler than `ActionKind` in `switching_game.mbt` —
-/// no Mega support in the screening rollout.
+/// Team action chosen for one rollout turn: `UseMove(mv_idx)`, `Mega(mv_idx)`,
+/// or `Switch(slot_idx)`. `TmMega` is legal only while `can_mega` is true.
+/// `team_rollout` commits the form change and then treats it as `TmUseMove`.
 priv enum TeamAction {
   TmUseMove(Int)
+  TmMega(Int)
   TmSwitch(Int)
+}
+
+///|
+fn team_action_kind(a : TeamAction) -> ActionKind {
+  match a {
+    TmUseMove(i) | TmMega(i) => UseMove(i)
+    TmSwitch(i) => Switch(i)
+  }
+}
+
+///|
+/// Same gate as SwitchingGame `can_mega`: the side has not mega evolved, the
+/// active is alive, and that active has `mega_form = Some`.
+fn mc_side_can_mega(
+  active : Int,
+  hps : Array[Int],
+  team : Array[Combatant],
+  mega_used : Bool,
+) -> Bool {
+  if active < 0 || active >= hps.length() || active >= team.length() {
+    return false
+  }
+  can_mega(active, hps, team, mega_used)
+}
+
+///|
+/// Post-mega species written onto the combatant. HP stays at the base value.
+/// `mega_form` is cleared so a later `effective_combatant(_, true)` does not
+/// rebuild the species and drop a Trace overlay that was written onto
+/// `ability`. Callers that still pass `is_mega=false` then read this species.
+fn mc_flatten_mega(c : Combatant) -> Combatant {
+  let e = effective_combatant(c, true)
+  { ..e, mega_form: None }
+}
+
+///|
+/// Expected damage of `atk` after mega, and the move index that damage came
+/// from. Protean is cleared, matching the commit in `team_rollout`.
+/// `only_move >= 0` scores that move alone (choice lock / two-turn lock).
+fn mc_mega_damage(
+  atk : Combatant,
+  dfn : Combatant,
+  atk_ranks : Array[Int],
+  def_ranks : Array[Int],
+  weather : @model.Weather,
+  field : @model.Field,
+  def_protean : String,
+  def_team : Array[Combatant],
+  def_slot : Int,
+  def_disguise_busted : Array[Bool],
+  atk_hp : Int,
+  atk_max_hp : Int,
+  atk_flash_fire : Bool,
+  only_move : Int,
+  def_reflect : Int,
+  def_light : Int,
+  def_aurora : Int,
+) -> (Double, Int) {
+  let view = mc_flatten_mega(atk)
+  let intact = disguise_intact_mc(
+    def_team,
+    def_slot,
+    def_disguise_busted,
+    attacker_ability=view.ability,
+  )
+  let dmg = best_expected_damage(
+    view,
+    dfn,
+    atk_ranks,
+    def_ranks,
+    weather~,
+    field~,
+    atk_protean_locked="",
+    def_protean_locked=def_protean,
+    def_disguise_intact=intact,
+    atk_hp~,
+    atk_max_hp~,
+    atk_flash_fire~,
+    only_move~,
+    def_reflect~,
+    def_light~,
+    def_aurora~,
+  )
+  if only_move >= 0 {
+    return (dmg, only_move)
+  }
+  let idx = match
+    pick_best_move(
+      view,
+      dfn,
+      atk_ranks~,
+      def_ranks~,
+      weather~,
+      field~,
+      atk_protean_locked="",
+      def_protean_locked=def_protean,
+      def_disguise_intact=intact,
+      atk_hp~,
+      atk_max_hp~,
+      atk_flash_fire~,
+      def_reflect~,
+      def_light~,
+      def_aurora~,
+    ) {
+    Some(i) => i
+    None => 0
+  }
+  (dmg, idx)
+}
+
+///|
+/// Greedy mega choice. Returns `(stay_value, -1)` when mega is illegal or the
+/// post-mega damage is not strictly greater, so the caller's stay-vs-switch
+/// comparison is unchanged.
+fn mc_prefer_mega(
+  stay_value : Double,
+  opp_hp_denom : Double,
+  legal : Bool,
+  atk : Combatant,
+  dfn : Combatant,
+  atk_ranks : Array[Int],
+  def_ranks : Array[Int],
+  weather : @model.Weather,
+  field : @model.Field,
+  def_protean : String,
+  def_team : Array[Combatant],
+  def_slot : Int,
+  def_disguise_busted : Array[Bool],
+  atk_hp : Int,
+  atk_max_hp : Int,
+  atk_flash_fire : Bool,
+  only_move : Int,
+  def_reflect : Int,
+  def_light : Int,
+  def_aurora : Int,
+) -> (Double, Int) {
+  if !legal {
+    return (stay_value, -1)
+  }
+  let (raw, idx) = mc_mega_damage(
+    atk,
+    dfn,
+    atk_ranks,
+    def_ranks,
+    weather,
+    field,
+    def_protean,
+    def_team,
+    def_slot,
+    def_disguise_busted,
+    atk_hp,
+    atk_max_hp,
+    atk_flash_fire,
+    only_move,
+    def_reflect,
+    def_light,
+    def_aurora,
+  )
+  let mega_value = raw / opp_hp_denom
+  if mega_value > stay_value {
+    (mega_value, idx)
+  } else {
+    (stay_value, -1)
+  }
+}
+
+///|
+/// Commit `TmMega` before accuracy, switches, and moves. The returned action
+/// is `TmUseMove` of the same index. A side that cannot mega is unchanged,
+/// including the array reference, so a rollout with no mega keeps the same
+/// team objects.
+fn mc_apply_mega_action(
+  action : TeamAction,
+  base : Array[Combatant],
+  traced : Array[String],
+  protean : Array[String],
+  active : Int,
+  hps : Array[Int],
+  mega_used : Bool,
+) -> (TeamAction, Array[Combatant], Bool, Bool) {
+  match action {
+    TmMega(i) => {
+      if !mc_side_can_mega(active, hps, base, mega_used) {
+        return (TmUseMove(i), base, mega_used, false)
+      }
+      let next = base.copy()
+      next[active] = mc_flatten_mega(next[active])
+      if active < protean.length() {
+        protean[active] = ""
+      }
+      clear_traced_slot(traced, active)
+      (TmUseMove(i), next, true, true)
+    }
+    other => (other, base, mega_used, false)
+  }
 }
 
 ///|
@@ -165,6 +373,13 @@ fn greedy_team_action(
   opp_protean_locked? : Array[String] = [],
   opp_disguise_busted? : Array[Bool] = [],
   my_flash_fire? : Array[Bool] = [],
+  can_switch? : Bool = true,
+  choice_lock? : Int = -1,
+  two_turn_lock? : Int = -1,
+  def_reflect? : Int = 0,
+  def_light? : Int = 0,
+  def_aurora? : Int = 0,
+  mega_used? : Bool = false,
 ) -> TeamAction? {
   // Stage 7 (Protean / Libero MC parity): per-slot ロックを greedy 評価に
   // 渡すための helper。slot が範囲外 / 配列未指定 (テスト用 default [] ) のとき
@@ -219,6 +434,9 @@ fn greedy_team_action(
         atk_hp=my_hps[s],
         atk_max_hp=my_team[s].pokemon.hp,
         atk_flash_fire=flash_fire_lit(my_flash_fire, s),
+        def_reflect~,
+        def_light~,
+        def_aurora~,
       )
       if score > best_score {
         best_score = score
@@ -227,10 +445,212 @@ fn greedy_team_action(
     }
     return Some(TmSwitch(best))
   }
-  // ε-greedy: uniform over all legal actions (UseMove for every move + Switch
-  // for every alive teammate other than `active`).
+  // 溜め中は同じ技だけ。ε で別の技に逃げない (DP の合法手が 1 つのときと同じ)。
+  // -1 のときはこの枝に入らない。メガできるときは、その技のメガ後期待ダメージが
+  // 厳密に大きいときだけ TmMega。乱数は消費しない。
+  if two_turn_lock >= 0 && two_turn_lock < my_team[active].moves.length() {
+    if mc_side_can_mega(active, my_hps, my_team, mega_used) {
+      let (mega_raw, _) = mc_mega_damage(
+        my_team[active],
+        opp_team[opp_active],
+        my_ranks,
+        opp_ranks,
+        weather,
+        field,
+        locked_of(opp_protean_locked, opp_active),
+        opp_team,
+        opp_active,
+        opp_disguise_busted,
+        my_hps[active],
+        my_team[active].pokemon.hp,
+        flash_fire_lit(my_flash_fire, active),
+        two_turn_lock,
+        def_reflect,
+        def_light,
+        def_aurora,
+      )
+      let base_raw = best_expected_damage(
+        my_team[active],
+        opp_team[opp_active],
+        my_ranks,
+        opp_ranks,
+        weather~,
+        field~,
+        atk_protean_locked=locked_of(my_protean_locked, active),
+        def_protean_locked=locked_of(opp_protean_locked, opp_active),
+        def_disguise_intact=opp_def_intact,
+        atk_hp=my_hps[active],
+        atk_max_hp=my_team[active].pokemon.hp,
+        atk_flash_fire=flash_fire_lit(my_flash_fire, active),
+        only_move=two_turn_lock,
+        def_reflect~,
+        def_light~,
+        def_aurora~,
+      )
+      if mega_raw > base_raw {
+        return Some(TmMega(two_turn_lock))
+      }
+    }
+    return Some(TmUseMove(two_turn_lock))
+  }
+  // こだわりスカーフで技固定中。-1 のときは下の既存 ε-greedy をそのまま走る。
+  if choice_lock >= 0 {
+    let moves = my_team[active].moves
+    let move_ok = choice_lock < moves.length()
+    let n_switch = if !can_switch {
+      0
+    } else {
+      let mut c = 0
+      for s in alive_slots {
+        if s != active {
+          c = c + 1
+        }
+      }
+      c
+    }
+    let n_moves = if move_ok { 1 } else { 0 }
+    // メガは固定中の技 1 本だけ。持てないときは 0 で、下の idx は従来と同じ。
+    let n_mega = if move_ok &&
+      mc_side_can_mega(active, my_hps, my_team, mega_used) {
+      1
+    } else {
+      0
+    }
+    let total_actions = n_moves + n_mega + n_switch
+    if total_actions == 0 {
+      return None
+    }
+    let draw = rng.int(limit=1000000).to_double() / 1000000.0
+    if draw < epsilon {
+      let idx = rng.int(limit=total_actions)
+      if move_ok && idx == 0 {
+        return Some(TmUseMove(choice_lock))
+      }
+      if n_mega > 0 && idx == n_moves {
+        return Some(TmMega(choice_lock))
+      }
+      let mut k = idx - n_moves - n_mega
+      for s in alive_slots {
+        if s == active {
+          continue
+        }
+        if k == 0 {
+          return Some(TmSwitch(s))
+        }
+        k = k - 1
+      }
+      if move_ok {
+        return Some(TmUseMove(choice_lock))
+      }
+      return None
+    }
+    let opp_hp_denom = {
+      let h = opp_team[opp_active].pokemon.hp
+      if h > 0 {
+        h.to_double()
+      } else {
+        1.0
+      }
+    }
+    let opp_locked = locked_of(opp_protean_locked, opp_active)
+    let active_locked = locked_of(my_protean_locked, active)
+    let stay_raw = if move_ok {
+      best_expected_damage(
+        my_team[active],
+        opp_team[opp_active],
+        my_ranks,
+        opp_ranks,
+        weather~,
+        field~,
+        atk_protean_locked=active_locked,
+        def_protean_locked=opp_locked,
+        def_disguise_intact=opp_def_intact,
+        atk_hp=my_hps[active],
+        atk_max_hp=my_team[active].pokemon.hp,
+        atk_flash_fire=flash_fire_lit(my_flash_fire, active),
+        only_move=choice_lock,
+        def_reflect~,
+        def_light~,
+        def_aurora~,
+      )
+    } else {
+      0.0
+    }
+    let stay_value = stay_raw / opp_hp_denom
+    let mut best_switch = -1
+    let mut best_switch_value = 0.0
+    let zero_ranks = [0, 0, 0, 0, 0]
+    for s in alive_slots {
+      if !can_switch || s == active {
+        continue
+      }
+      let v = best_expected_damage(
+          my_team[s],
+          opp_team[opp_active],
+          zero_ranks,
+          opp_ranks,
+          weather~,
+          field~,
+          atk_protean_locked=locked_of(my_protean_locked, s),
+          def_protean_locked=opp_locked,
+          def_disguise_intact=opp_def_intact,
+          atk_hp=my_hps[s],
+          atk_max_hp=my_team[s].pokemon.hp,
+          atk_flash_fire=flash_fire_lit(my_flash_fire, s),
+          def_reflect~,
+          def_light~,
+          def_aurora~,
+        ) /
+        opp_hp_denom
+      if v > best_switch_value {
+        best_switch_value = v
+        best_switch = s
+      }
+    }
+    let (active_value, mega_idx) = mc_prefer_mega(
+      stay_value,
+      opp_hp_denom,
+      move_ok && mc_side_can_mega(active, my_hps, my_team, mega_used),
+      my_team[active],
+      opp_team[opp_active],
+      my_ranks,
+      opp_ranks,
+      weather,
+      field,
+      opp_locked,
+      opp_team,
+      opp_active,
+      opp_disguise_busted,
+      my_hps[active],
+      my_team[active].pokemon.hp,
+      flash_fire_lit(my_flash_fire, active),
+      choice_lock,
+      def_reflect,
+      def_light,
+      def_aurora,
+    )
+    if best_switch >= 0 && best_switch_value > active_value + SWITCH_HYSTERESIS {
+      return Some(TmSwitch(best_switch))
+    }
+    if mega_idx >= 0 {
+      return Some(TmMega(mega_idx))
+    }
+    if move_ok {
+      return Some(TmUseMove(choice_lock))
+    }
+    if best_switch >= 0 {
+      return Some(TmSwitch(best_switch))
+    }
+    return None
+  }
+  // ε-greedy: uniform over all legal actions (UseMove for every move, Mega
+  // for every move when `can_mega`, and Switch for every alive teammate
+  // other than `active`). `n_mega = 0` keeps the old index layout.
   let n_moves = my_team[active].moves.length()
-  let n_switch = {
+  // バインド中は交代を候補に入れない。既定 true のとき従来と同じ本数。
+  let n_switch = if !can_switch {
+    0
+  } else {
     let mut c = 0
     for s in alive_slots {
       if s != active {
@@ -239,7 +659,12 @@ fn greedy_team_action(
     }
     c
   }
-  let total_actions = n_moves + n_switch
+  let n_mega = if mc_side_can_mega(active, my_hps, my_team, mega_used) {
+    n_moves
+  } else {
+    0
+  }
+  let total_actions = n_moves + n_mega + n_switch
   if total_actions == 0 {
     return None
   }
@@ -249,8 +674,11 @@ fn greedy_team_action(
     if idx < n_moves {
       return Some(TmUseMove(idx))
     }
-    // find the idx-n_moves-th switch slot in alive_slots order
-    let mut k = idx - n_moves
+    if idx < n_moves + n_mega {
+      return Some(TmMega(idx - n_moves))
+    }
+    // find the (idx - moves - megas)-th switch slot in alive_slots order
+    let mut k = idx - n_moves - n_mega
     for s in alive_slots {
       if s == active {
         continue
@@ -286,13 +714,16 @@ fn greedy_team_action(
       atk_hp=my_hps[active],
       atk_max_hp=my_team[active].pokemon.hp,
       atk_flash_fire=flash_fire_lit(my_flash_fire, active),
+      def_reflect~,
+      def_light~,
+      def_aurora~,
     ) /
     opp_hp_denom
   let mut best_switch = -1
   let mut best_switch_value = 0.0
   let zero_ranks = [0, 0, 0, 0, 0]
   for s in alive_slots {
-    if s == active {
+    if !can_switch || s == active {
       continue
     }
     let v = best_expected_damage(
@@ -308,6 +739,9 @@ fn greedy_team_action(
         atk_hp=my_hps[s],
         atk_max_hp=my_team[s].pokemon.hp,
         atk_flash_fire=flash_fire_lit(my_flash_fire, s),
+        def_reflect~,
+        def_light~,
+        def_aurora~,
       ) /
       opp_hp_denom
     if v > best_switch_value {
@@ -315,8 +749,35 @@ fn greedy_team_action(
       best_switch = s
     }
   }
-  if best_switch >= 0 && best_switch_value > stay_value + SWITCH_HYSTERESIS {
+  let (active_value, mega_idx) = mc_prefer_mega(
+    stay_value,
+    opp_hp_denom,
+    mc_side_can_mega(active, my_hps, my_team, mega_used),
+    my_team[active],
+    opp_team[opp_active],
+    my_ranks,
+    opp_ranks,
+    weather,
+    field,
+    opp_locked,
+    opp_team,
+    opp_active,
+    opp_disguise_busted,
+    my_hps[active],
+    my_team[active].pokemon.hp,
+    flash_fire_lit(my_flash_fire, active),
+    -1,
+    def_reflect,
+    def_light,
+    def_aurora,
+  )
+  if best_switch >= 0 && best_switch_value > active_value + SWITCH_HYSTERESIS {
     return Some(TmSwitch(best_switch))
+  }
+  // メガ後の期待ダメージがメガ前を厳密に上回るときだけメガする。
+  // 同点は従来の UseMove（防御や素早さだけのメガは ε 側でサンプルする）。
+  if mega_idx >= 0 {
+    return Some(TmMega(mega_idx))
   }
   // UseMove: greedy max-damage move. Fall back to move 0 if no damaging move.
   // Stage 7: ロック中の Protean 個体は active_locked / opp_locked を渡して
@@ -335,6 +796,9 @@ fn greedy_team_action(
       atk_hp=my_hps[active],
       atk_max_hp=my_team[active].pokemon.hp,
       atk_flash_fire=flash_fire_lit(my_flash_fire, active),
+      def_reflect~,
+      def_light~,
+      def_aurora~,
     ) {
     Some(i) => Some(TmUseMove(i))
     None => Some(TmUseMove(0))
@@ -372,11 +836,10 @@ fn greedy_team_action(
 /// `tick_and_fire_wish_inplace` が active slot へ向けて発動する。DP 側
 /// (`SwitchingGameState.my_wish_turns : Int`) と同じ slot-bound 仕様。
 /// `attacker_status` は Rest が `RestSleep(2)` を上書きするために必要。
-/// `defender_megaed` は LeechSeed くさ判定の mega 後 type 解決に渡す
-/// (MC では常に false 固定の dummy 配列だが、シグネチャは DP 側
-/// `effective_combatant` 経路と整合)。MC は attacker mega を解決しないため
-/// attacker_megaed は受け取らない (現状の MC は mega 未モデル、`apply_healing`
-/// 側は attacker_ability を raw に読むので mega 後 ability の解決も不要)。
+/// `defender_megaed` は LeechSeed くさ判定の mega 後 type 解決に渡す。
+/// メガした slot は種族へ書き戻して `mega_form` を外してあるので、
+/// megaed が真でも偽でも `effective_combatant` は同じ種族を返す。
+/// attacker の回復特性も、書き戻した combatant の raw ability を読む。
 ///
 /// `applied for both damaging and status moves` — `team_perform_attack` は
 /// status moves で damage を返さないが、本関数の全 phase (stat_effects 〜
@@ -407,6 +870,7 @@ fn team_apply_post_hit(
   dmg : Int,
   immune? : Bool = false,
   defender_flash_fire? : Array[Bool] = [],
+  defender_status? : Array[@model.StatusCondition] = [],
 ) -> Unit {
   // 吸収 (そうしょく / ちくでん / ちょすい / かんそうはだ / でんきエンジン /
   // ひらいしん / もらいび): 技は当たらない。防御側のランク上昇と 1/4 回復だけ行い、
@@ -473,7 +937,7 @@ fn team_apply_post_hit(
     attacker_ability,
     defender_team[defender_active].ability,
   )
-  // MC は mega 未モデルなので raw のタイプ。フラワーベール以外は
+  // メガ後は書き戻した種族のタイプ。フラワーベール以外は
   // ability_blocks_opp_stat_drop が type を読まない。
   let defender_mon = defender_team[defender_active].pokemon
   apply_stat_effects(
@@ -500,9 +964,9 @@ fn team_apply_post_hit(
   let attacker_max = effective_hp(attacker_team[attacker_active])
   let weather = weather_state[0]
   // Stage H (terrain × sleep): Rest がエレキ / ミストフィールド下で grounded
-  // 使用者に失敗する DP 挙動を MC でも再現する。MC は mega を模さないため raw
-  // combatant で grounded を解く (DP の `effective_combatant(_, false)` に相当
-  // — mc_psychic_priority_blocked と同方針)。field は現在の field_state[0]。
+  // 使用者に失敗する DP 挙動を MC でも再現する。grounded は書き戻し後の
+  // raw combatant で解く (メガ前は素の種族。`effective_combatant(_, false)`
+  // と同値)。field は現在の field_state[0]。
   let attacker_c = attacker_team[attacker_active]
   let attacker_grounded = @damage.is_grounded(
     type1=attacker_c.pokemon.type1,
@@ -595,6 +1059,46 @@ fn team_apply_post_hit(
     }
     None => ()
   }
+  // こうそくスピンの素早さ、おかたづけの攻撃・素早さ、キラースピンのどく。
+  // Move 側に同じ効果があるときは足さない。設置が無くても除去技なので適用する。
+  if !immune {
+    let ab = attacker_team[attacker_active].ability
+    if mv.name == "こうそくスピン" && !move_has_self_stat(mv, 4) {
+      attacker_ranks[4] = clamp_rank_for(
+        ab, attacker_ranks[4] + self_stage_delta(ab, 1),
+      )
+    }
+    if mv.name == "おかたづけ" {
+      if !move_has_self_stat(mv, 0) {
+        attacker_ranks[0] = clamp_rank_for(
+          ab, attacker_ranks[0] + self_stage_delta(ab, 1),
+        )
+      }
+      if !move_has_self_stat(mv, 4) {
+        attacker_ranks[4] = clamp_rank_for(
+          ab, attacker_ranks[4] + self_stage_delta(ab, 1),
+        )
+      }
+    }
+    if mv.name == "キラースピン" &&
+      mv.status_effect is None &&
+      defender_active < defender_status.length() &&
+      defender_hps[defender_active] > 0 &&
+      defender_status[defender_active] == @model.None {
+      let def = defender_team[defender_active]
+      let kind = @model.PoisonKind
+      if !@model.immune_to_status(kind, def.pokemon.type1, def.pokemon.type2) &&
+        !ability_blocks_status(
+          def.ability,
+          kind,
+          weather=weather_state[0],
+          type1=def.pokemon.type1,
+          type2=def.pokemon.type2,
+        ) {
+        defender_status[defender_active] = @model.inflict_status(kind)
+      }
+    }
+  }
 }
 
 ///|
@@ -635,9 +1139,9 @@ pub fn tick_and_fire_wish_inplace(
 ///|
 /// MC 版 ばけのかわ (Disguise) intact 判定。`defender_slot` の被弾側が ばけのかわ を
 /// 持ち、かつ `busted[defender_slot]` が false (まだ剥がれていない) なら true。DP 側
-/// `disguise_intact_of` (switching_game_turn.mbt) と semantics 一致 — MC は mega を
-/// 未モデルなので raw ability を読む (ばけのかわ を持つ mega form は存在しないため
-/// raw = mega 後実効と常に一致)。bounds check は他の per-slot ヘルパーと同じ防御スタ
+/// `disguise_intact_of` (switching_game_turn.mbt) と semantics 一致 — raw ability
+/// を読む。メガ後は書き戻した種族なので、ばけのかわ を持つ mega form が無い限り
+/// raw = mega 後実効。bounds check は他の per-slot ヘルパーと同じ防御スタ
 /// イル。`busted` が空配列 (greedy の default) のときは busted 未設定 = intact 扱い。
 fn disguise_intact_mc(
   defender_team : Array[Combatant],
@@ -723,14 +1227,130 @@ fn team_perform_attack(
   def_protean_locked? : String = "",
   def_disguise_intact? : Bool = false,
   atk_flash_fire? : Bool = false,
+  track_two_turn? : Bool = false,
+  two_turn_lock? : Int = -1,
+  move_index? : Int = -1,
+  defender_charged? : String = "",
+  lock_out? : Array[Int] = [],
+  defender_guard? : Int = 0,
+  protect_io? : Array[Int] = [],
+  contact_hps? : Array[Int] = [],
+  contact_status? : Array[@model.StatusCondition] = [],
+  contact_slot? : Int = 0,
+  attacker_is_own? : Bool = true,
+  screen_io? : Array[Int] = [],
+  hazard_io? : Array[Int] = [],
 ) -> (Int, Int, Bool, Bool) {
+  // まもる自体。バッファを渡したときだけ stall を進める。渡さない既存呼び出しは従来の return。
+  if protect_io.length() >= 2 && is_protect_move(mv.name) {
+    mc_commit_protect(mv.name, protect_io, rng)
+    return (defender_hp, 0, false, false)
+  }
+  // 壁を張る技。長さ 6 のバッファを渡したときだけ。まもるで防がれたときは張らない。
+  // オーロラベールはゆき以外では張らない。
+  if mc_screen_ok(screen_io) && is_screen_move(mv.name) {
+    if defender_guard != 0 {
+      match protect_interaction(defender_guard, mv, attacker.ability) {
+        PvBlock => return (defender_hp, 0, false, true)
+        _ => ()
+      }
+    }
+    if !(mv.name == "オーロラベール" && weather != @model.Weather::Snow) {
+      mc_set_screen(
+        screen_io,
+        attacker_is_own,
+        screen_kind(mv.name),
+        screen_duration(attacker.item),
+      )
+    }
+    return (defender_hp, 0, false, false)
+  }
+  // 設置を張る技。長さ 8 のバッファを渡したときだけ。無いときは下の威力 0 経路。
+  if mc_hazard_ok(hazard_io) && is_hazard_setter(mv.name) {
+    if defender_guard != 0 {
+      match protect_interaction(defender_guard, mv, attacker.ability) {
+        PvBlock => return (defender_hp, 0, false, true)
+        _ => ()
+      }
+    }
+    mc_commit_setter(hazard_io, attacker_is_own, attacker, defender, mv)
+    return (defender_hp, 0, false, false)
+  }
   if mv.power <= 0 {
     // Status moves: no damage and no in-place stat mutation. The caller
     // applies `stat_effects` (with opp_alive gating) via
     // `team_apply_post_hit` so both branches share one resolver. ばけのかわ は
     // 変化技では剥がれず chip も無い (dmg_for_effects=0, busted=false)。
+    // きりばらいなど威力 0 の壁破壊。バッファが無いときは no-op。
+    if breaks_screens(mv.name) {
+      mc_clear_defender(screen_io, attacker_is_own)
+    }
+    // 設置が 0 のときは clear / swap が no-op。きりばらいの外れはこの関数に来ない。
+    if mc_hazard_ok(hazard_io) {
+      if mv.name == "きりばらい" {
+        mc_clear_side(hazard_io, !attacker_is_own)
+      } else if mv.name == "コートチェンジ" {
+        mc_swap_hazards(hazard_io)
+      } else if mv.name == "おかたづけ" {
+        mc_clear_side(hazard_io, true)
+        mc_clear_side(hazard_io, false)
+      }
+    }
     return (defender_hp, 0, false, false)
   }
+  // track_two_turn が false のときはここを通らない。溜めと姿隠しの外れは rng を消費しない。
+  if track_two_turn {
+    let stop = mc_note_two_turn(
+      lock_out,
+      mv.name,
+      weather,
+      two_turn_lock,
+      move_index,
+      atk_ranks,
+      effective_combatant(attacker, false).ability,
+    )
+    if stop ||
+      (defender_charged != "" && !two_turn_hits(mv.name, defender_charged)) {
+      return (defender_hp, 0, false, false)
+    }
+  }
+  // 相手の守りが 0 のときはこの先のダメージロールも従来どおり。
+  let mut protect_quarter = false
+  if defender_guard != 0 {
+    match protect_interaction(defender_guard, mv, attacker.ability) {
+      PvBlock => {
+        mc_apply_protect_contact(
+          defender_guard,
+          mv,
+          attacker,
+          contact_hps,
+          contact_status,
+          atk_ranks,
+          contact_slot,
+          weather,
+          field,
+        )
+        return (defender_hp, 0, false, true)
+      }
+      PvQuarter => protect_quarter = true
+      PvBreak | PvThrough => ()
+    }
+  }
+  // 命中前に割る。まもるで防がれたときは上で return している。
+  if breaks_screens(mv.name) {
+    mc_clear_defender(screen_io, attacker_is_own)
+  }
+  let (def_reflect, def_light, def_aurora) = mc_defender_turns(
+    screen_io, attacker_is_own,
+  )
+  let hit_wall = screen_wall(
+    def_reflect,
+    def_light,
+    def_aurora,
+    mv.category,
+    attacker.ability,
+    mv.name,
+  )
   let atk_rank = match mv.category {
     @model.Physical => atk_ranks[0]
     @model.Special => atk_ranks[2]
@@ -744,8 +1364,9 @@ fn team_perform_attack(
   // Stage 7 (Protean / Libero MC parity): 実ダメージ解決も greedy 選択
   // (`best_expected_damage` / `pick_best_move`) と **同一の** Protean override を
   // 適用する。片側だけ override すると greedy と実ダメージが乖離して DP / MC
-  // parity が崩れる (過去類似バグ)。MC は mega 未モデルなので is_mega=false 固定で
-  // `effective_combatant` を再利用 (SSoT)。"" のときは override 無しで bit-exact。
+  // parity が崩れる (過去類似バグ)。メガ済みの combatant は flatten 済みなので
+  // is_mega=false の `effective_combatant` がその種族を返す (SSoT)。
+  // "" のときは override 無しで bit-exact。
   let attacker_eff = effective_combatant(
     attacker,
     false,
@@ -770,6 +1391,7 @@ fn team_perform_attack(
       weather~,
       field~,
       protean_consumed=atk_consumed,
+      wall=hit_wall,
     ),
   )
   if r.is_immune {
@@ -792,7 +1414,13 @@ fn team_perform_attack(
   }
 
   let idx = rng.int(limit=16)
-  let raw = r.damages[idx]
+  let rolled = r.damages[idx]
+  let raw = if !track_two_turn {
+    rolled
+  } else {
+    let m = two_turn_power_mod(mv.name, weather, defender_charged)
+    if m == 4096 { rolled } else { @damage.round5(rolled, m) }
+  }
   if def_disguise_intact {
     // ばけのかわ intact: 初段被弾を無効化し、代わりに chip (= 最大HP/8 床) で剥がす。
     // 連続技は初段のみブロック → chip + (このロールの total − 初段) を通す。most-likely
@@ -809,7 +1437,12 @@ fn team_perform_attack(
       None => raw
     }
     let later = if raw - first_hit > 0 { raw - first_hit } else { 0 }
-    let dealt = chip + burn_halve(later)
+    let dealt0 = chip + burn_halve(later)
+    let dealt = if protect_quarter {
+      @damage.round5(dealt0, 1024)
+    } else {
+      dealt0
+    }
     let new_hp = if defender_hp - dealt < 0 { 0 } else { defender_hp - dealt }
     // dmg_for_effects = actual_dealt - chip (DP と同 semantics)。単発ブロック時は
     // actual_dealt = chip なので 0 → recoil / drain 0。0 床でクランプ。
@@ -819,14 +1452,33 @@ fn team_perform_attack(
     } else {
       0
     }
+    if protect_quarter {
+      mc_apply_protect_contact(
+        defender_guard, mv, attacker, contact_hps, contact_status, atk_ranks,
+        contact_slot, weather, field,
+      )
+    }
+    mc_on_damaging_hazard(hazard_io, attacker_is_own, attacker, mv)
     return (new_hp, dmg_for_effects, true, false)
   }
   // 非 ばけのかわ: 従来どおり (単一ロール、burn 半減、0 床クランプ)。rng 消費は
   // intact 分岐と同じ 1 回 (`idx`) なので、非 disguise チームの決定性は bit-exact。
   // overkill 分が dmg_for_effects で過大計上されないよう、HP を 0 床にした差分
   // (= actual dealt = min(dmg, defender_hp)) を dmg_for_effects として返す。
-  let dmg = burn_halve(raw)
+  let dmg0 = burn_halve(raw)
+  let dmg = if protect_quarter {
+    @damage.round5(dmg0, 1024)
+  } else {
+    dmg0
+  }
   let new_hp = if defender_hp - dmg < 0 { 0 } else { defender_hp - dmg }
+  if protect_quarter {
+    mc_apply_protect_contact(
+      defender_guard, mv, attacker, contact_hps, contact_status, atk_ranks,
+      contact_slot, weather, field,
+    )
+  }
+  mc_on_damaging_hazard(hazard_io, attacker_is_own, attacker, mv)
   (new_hp, defender_hp - new_hp, false, false)
 }
 
@@ -858,7 +1510,15 @@ fn mc_attempt_accuracy(
   defender : Combatant,
   weather : @model.Weather,
   defender_protean? : String = "",
+  field? : @model.Field = @model.Field::None,
+  two_turn_lock? : Int = -999,
+  move_index? : Int = -1,
 ) -> Int {
+  // 既定 -999 は従来の呼び出し。溜めターンだけ命中判定をしない。
+  if two_turn_lock != -999 &&
+    two_turn_is_charging(mv.name, weather, two_turn_lock, move_index) {
+    return 100
+  }
   let atk_eff = effective_combatant(attacker, false)
   let def_eff0 = effective_combatant(
     defender, false, protean_locked=defender_protean,
@@ -878,7 +1538,7 @@ fn mc_attempt_accuracy(
       def_eff.pokemon.type1,
       def_eff.pokemon.type2,
     ) ||
-    status_move_fails_on_foe(atk_eff, mv, def_eff, weather) {
+    status_move_fails_on_foe(atk_eff, mv, def_eff, weather, field=field) {
     100
   } else {
     mv.accuracy
@@ -1057,7 +1717,7 @@ fn mc_resolve_pending_attempt(
 
 ///|
 /// ふくつのこころ (MC): ひるみで行動を止められた側の素早さランクを +1 する (DP
-/// `ws_with_flinch_speed_boost` と同じ `clamp_rank_for`)。MC は mega を模さないので生の特性を読む。
+/// `ws_with_flinch_speed_boost` と同じ `clamp_rank_for`)。特性は書き戻し後の raw。
 fn mc_flinch_speed_boost(ranks : Array[Int], ability : String) -> Unit {
   if ability_flinch_speed_boost(ability) {
     ranks[4] = clamp_rank_for(ability, ranks[4] + 1)
@@ -1114,8 +1774,8 @@ fn mc_thaw_target_after_secondary(
 /// Misty Terrain block (switching_game_effects.mbt Stage G-2) を移植する。
 /// ミストフィールド下で grounded な defender には major status + confusion +
 /// freeze-dry の凍りが付与されない。grounded SSoT は `@damage.is_grounded`。
-/// MC は mega を未モデルなので raw combatant をそのまま読む (= DP の
-/// `effective_combatant(c, false)` と一致)。これが無いと ScreenedSwitchingGame
+/// raw combatant を読む。メガ後は書き戻した種族なので
+/// `effective_combatant(c, false)` と一致する。これが無いと ScreenedSwitchingGame
 /// の MC screening phase が Misty 下で status 技を過大評価し、DP refine phase と
 /// payoff が割れる。
 fn mc_try_apply_status(
@@ -1184,7 +1844,7 @@ fn mc_try_apply_status(
     return
   }
   // 特性の状態異常免疫。DP `status_blocked_by_holder_ability` と同じ
-  // `ability_blocks_status`。MC は mega を模さないので raw combatant
+  // `ability_blocks_status`。特性は書き戻し後の raw combatant
   // (変化技だけ Protean でタイプを上書きした eff)。
   if ability_blocks_status(
     defender_ability_for_move(attacker_ability, imm_ab),
@@ -1196,7 +1856,7 @@ fn mc_try_apply_status(
     return
   }
   // りんぷん: ダメージ技の追加効果を全 kind で止める。こおり だけ はれ / マグマのよろい も止める
-  // (DP `secondary_blocked_by_holder` と同じ規則)。MC は mega を模さないので raw combatant の特性。
+  // (DP `secondary_blocked_by_holder` と同じ規則)。特性は書き戻し後の raw。
   let seen_ability = defender_ability_for_move(attacker_ability, c.ability)
   if mv.power > 0 && ability_blocks_secondary(seen_ability) {
     return
@@ -1208,7 +1868,7 @@ fn mc_try_apply_status(
   // Stage H: terrain (Misty / Electric) は grounded defender への状態異常付与を
   // 阻止する (DP `maybe_apply_status_fanout` Stage G-2 / H と semantics 一致)。
   // 阻止対象 kind は `field_blocks_status` に集約: Misty は全状態、Electric は
-  // ねむり / あくび予告 のみ。MC は mega を模さないため raw combatant で判定。
+  // ねむり / あくび予告 のみ。判定は書き戻し後の raw combatant。
   if field_blocks_status(field, kind) {
     if @damage.is_grounded(
         type1=c.pokemon.type1,
@@ -1241,6 +1901,10 @@ fn mc_psychic_priority_blocked(
   attacker_hp? : Int = 0,
   attacker_max_hp? : Int = 0,
 ) -> Bool {
+  // まもるは自分対象。サイコフィールドは相手への先制を止める。
+  if is_protect_move(mv.name) {
+    return false
+  }
   // 省略時は補正 0。既存の base priority>0 テストはそのまま。
   if effective_priority(attacker_ability, mv, attacker_hp, attacker_max_hp) <= 0 {
     return false
@@ -1351,7 +2015,9 @@ fn mc_status_fail_before_hit(
   let def0 = effective_combatant(
     defender, false, protean_locked=defender_protean,
   )
-  status_move_fails_on_foe(atk, mv, defender_for_mold_breaker(atk, def0), weather)
+  status_move_fails_on_foe(
+    atk, mv, defender_for_mold_breaker(atk, def0), weather, field=field,
+  )
 }
 
 // Stage 13: `mc_eot_slip` は削除。MC rollout の EOT 状態異常 slip は DP 側
@@ -1364,7 +2030,7 @@ fn mc_status_fail_before_hit(
 /// スロットへ Protean ロックを記録する。DP 側 `protean_lock_type` と同じ条件
 /// (解決後タイプ、単タイプ一致では消費しない、テラスタル中は非発動)。命中・
 /// 無効・吸収に加え、命中外れでも呼ぶ (Showdown `PrepareHit` は Accuracy より前)。
-/// MC は mega 未モデルなので raw ability。
+/// 特性は書き戻し後の raw ability（メガしたターンは先にロックを外してある）。
 fn record_protean_lock(
   locked : Array[String],
   active : Int,
@@ -1390,10 +2056,10 @@ fn record_protean_lock(
 ///   `turn_limit` elapses with both sides still alive (same draw convention
 ///   as the DP `terminal_value`)
 ///
-/// Mega evolution is not modelled here (screening heuristic).
+/// Mega evolution follows SwitchingGame: once per side, before the move.
 pub fn team_rollout(
-  own : Array[Combatant],
-  opp : Array[Combatant],
+  own_in : Array[Combatant],
+  opp_in : Array[Combatant],
   rng : @random.Rand,
   turn_limit? : Int = MC_TURN_LIMIT,
   epsilon? : Double = default_rollout_epsilon,
@@ -1402,6 +2068,12 @@ pub fn team_rollout(
   my_fresh? : Bool? = None,
   opp_fresh? : Bool? = None,
 ) -> Double {
+  let mut own_base = own_in
+  let mut opp_base = opp_in
+  let mut own = own_in
+  let mut opp = opp_in
+  let own_traced : Array[String] = Array::make(own.length(), "")
+  let opp_traced : Array[String] = Array::make(opp.length(), "")
   let own_hps = Array::make(own.length(), 0)
   let opp_hps = Array::make(opp.length(), 0)
   for i in 0..<own.length() {
@@ -1433,8 +2105,9 @@ pub fn team_rollout(
   //   - *_leech_seeded[i]: i 番スロットがやどりぎ tick を受けるか
   //   - *_wish_turns: per-side scalar (1-element 配列で mutable に渡す)。
   //     active slot に貼り付く Wish を表現する (DP 側 Int と同 semantics)。
-  // mega は MC では未モデル化 (screening 用) なので megaed は false 固定の
-  // dummy 配列を用意 (effective_combatant + LeechSeed くさ判定で使う)。
+  // メガした slot は combatant へ種族を書き戻し、mega_form を外す。
+  // megaed は DP と同じく slot フラグ。書き戻し後は effective_combatant が
+  // 恒等なので、raw 読みと megaed 読みが同じ種族を見る。
   // Stage H: caller-provided initial weather / field を seed して MC を回す。
   // 既存 default (Weather::None / Field::None + turns=0) 動作は引数省略時に
   // bit-exact 維持される。caller が `Sun` を渡せば、Sun の効果が damage 計算 +
@@ -1457,6 +2130,8 @@ pub fn team_rollout(
   let opp_wish_turns : Array[Int] = [-1]
   let own_megaed : Array[Bool] = Array::make(own.length(), false)
   let opp_megaed : Array[Bool] = Array::make(opp.length(), false)
+  let mut own_mega_used = false
+  let mut opp_mega_used = false
   // ばけのかわ (Disguise): per-slot 消費フラグ。false = intact (初段被弾を無効化)。
   // ミミッキュ が初めてダメージ技を受けたとき chip で剥がれ true になる。1 戦闘
   // 1 回のみ・交代しても回復しないため、Switch arm では **リセットしない** (DP 側
@@ -1467,7 +2142,7 @@ pub fn team_rollout(
   // リベロ 使用者が初手で撃った技のタイプを記録し、以降の攻撃 STAB / 被弾相性に
   // override で効かせる (DP 側 `SwitchingGameState.{my,opp}_protean_locked` と同じ
   // slot-bound semantics)。"" = 未ロック。switch-out で "" に戻る (once per
-  // switch-in)。MC は mega 未モデルなので mega リセットは無い。
+  // switch-in)。メガしたターンは `mc_apply_mega_action` が先にロックを外す。
   let own_protean_locked : Array[String] = Array::make(own.length(), "")
   let opp_protean_locked : Array[String] = Array::make(opp.length(), "")
   // もらいび状態。炎技を吸収した slot だけ true。交代で出ていく slot は false。
@@ -1477,31 +2152,75 @@ pub fn team_rollout(
   // 同じ slot-bound・戦闘持続 semantics (交代で回復しない)。Switch arm ではリセットしない。
   let own_item_consumed : Array[Bool] = Array::make(own.length(), false)
   let opp_item_consumed : Array[Bool] = Array::make(opp.length(), false)
+  // 壁。0..2 が自分、3..5 が相手。交代では消さない。
+  let screen_buf : Array[Int] = [0, 0, 0, 0, 0, 0]
+  // 設置。0..3 が自分、4..7 が相手 (ステルスロック, まきびし, どくびし, ねばねばネット)。
+  let hazard_buf : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
   let mut own_active = 0
   let mut opp_active = 0
+  // こんらんは場のアクティブだけ。交代で 0。控えには残さない。
+  let mut own_confusion = 0
+  let mut opp_confusion = 0
+  // メロメロは場のアクティブだけ。交代 (どちらが出ても) で両方 0。
+  let mut own_attract = 0
+  let mut opp_attract = 0
+  // バインドは場のアクティブだけ。交代 (どちらが出ても) で両方 0。
+  let mut own_bind = 0
+  let mut opp_bind = 0
+  // ほろびのうたは場のアクティブだけ。交代した側だけ 0。相手側は残る。
+  let mut own_perish = 0
+  let mut opp_perish = 0
   // ねこだまし。None は未追跡 (select の既定)。Some は交代で true、技の行動で false。
   let mut own_fresh : Bool? = my_fresh
   let mut opp_fresh : Bool? = opp_fresh
+  // こだわりスカーフの技固定。-1 は未固定。スカーフ以外は -1 のまま。
+  let mut own_choice = -1
+  let mut opp_choice = -1
+  // 2ターン技の溜め。-1 は溜めていない。中身を perform が書き換える。
+  let own_two_buf = [-1]
+  let opp_two_buf = [-1]
+  // まもる系。[stall, guard]。guard はターン末に 0。まもるを撃たないときは 0 のまま。
+  let own_prot = [0, 0]
+  let opp_prot = [0, 0]
   // 登場時いかく: 先発 lead 同士 (双方 slot 0)。DP 側 switching_game_winrate_stats
-  // の初期 lead 配線 (apply_intimidate_entry x2) と同 semantics。MC は mega
-  // 未モデル (megaed 常 false) なので raw の combatant.ability で判定する
-  // (DP は effective_combatant の mega 後実効特性)。
-  apply_intimidate_on_entry(
-    own[own_active].ability,
-    opp[opp_active].ability,
-    opp_ranks,
-    own_ranks,
-    target_type1=opp[opp_active].pokemon.type1,
-    target_type2=opp[opp_active].pokemon.type2,
-  )
-  apply_intimidate_on_entry(
-    opp[opp_active].ability,
-    own[own_active].ability,
-    own_ranks,
-    opp_ranks,
-    target_type1=own[own_active].pokemon.type1,
-    target_type2=own[own_active].pokemon.type2,
-  )
+  // の初期 lead 配線 (apply_intimidate_entry x2) と同 semantics。
+  // 先発はまだメガしていないので raw ability はメガ前。メガでは再発動しない。
+  // どちらもトレースでないときは下の 2 呼び出しが従来どおり。rng は消費しない。
+  let own_status_lead : Array[@model.StatusCondition] = [own_status[0]]
+  let opp_status_lead : Array[@model.StatusCondition] = [opp_status[0]]
+  match resolve_trace_entries(
+    own_base, 0, own_megaed, own_status_lead, own_ranks, own_traced,
+    opp_base, 0, opp_megaed, opp_status_lead, opp_ranks, opp_traced,
+  ) {
+    None => {
+      apply_intimidate_on_entry(
+        own[own_active].ability,
+        opp[opp_active].ability,
+        opp_ranks,
+        own_ranks,
+        target_type1=opp[opp_active].pokemon.type1,
+        target_type2=opp[opp_active].pokemon.type2,
+      )
+      apply_intimidate_on_entry(
+        opp[opp_active].ability,
+        own[own_active].ability,
+        own_ranks,
+        opp_ranks,
+        target_type1=own[own_active].pokemon.type1,
+        target_type2=own[own_active].pokemon.type2,
+      )
+    }
+    Some(snaps) => {
+      let snap = if snaps.length() >= 2 && rng.boolean() {
+        snaps[1]
+      } else {
+        snaps[0]
+      }
+      install_trace_snap(snap, own_ranks, opp_ranks, own_traced, opp_traced)
+      own = overlay_traced_team(own_base, own_traced, own_megaed)
+      opp = overlay_traced_team(opp_base, opp_traced, opp_megaed)
+    }
+  }
   // しろいハーブ: 先発の登場時いかく直後に両 lead を判定する (DP の lead 配線と同じ位置)。
   apply_held_item_stat_reset_pair(
     own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -1525,6 +2244,26 @@ pub fn team_rollout(
       opp_protean_locked~,
       opp_disguise_busted~,
       my_flash_fire=own_flash_fire,
+      can_switch=bind_switch_free(
+        own_bind,
+        own[own_active],
+        false,
+        if own_active < own_protean_locked.length() {
+          own_protean_locked[own_active]
+        } else {
+          ""
+        },
+      ),
+      choice_lock=effective_choice_lock(
+        own[own_active].item,
+        slot_flag(own_item_consumed, own_active),
+        own_choice,
+      ),
+      two_turn_lock=own_two_buf[0],
+      def_reflect=screen_buf[3],
+      def_light=screen_buf[4],
+      def_aurora=screen_buf[5],
+      mega_used=own_mega_used,
     )
     let a_opp = greedy_team_action(
       opp_active,
@@ -1543,11 +2282,77 @@ pub fn team_rollout(
       opp_protean_locked=own_protean_locked,
       opp_disguise_busted=own_disguise_busted,
       my_flash_fire=opp_flash_fire,
+      can_switch=bind_switch_free(
+        opp_bind,
+        opp[opp_active],
+        false,
+        if opp_active < opp_protean_locked.length() {
+          opp_protean_locked[opp_active]
+        } else {
+          ""
+        },
+      ),
+      choice_lock=effective_choice_lock(
+        opp[opp_active].item,
+        slot_flag(opp_item_consumed, opp_active),
+        opp_choice,
+      ),
+      two_turn_lock=opp_two_buf[0],
+      def_reflect=screen_buf[0],
+      def_light=screen_buf[1],
+      def_aurora=screen_buf[2],
+      mega_used=opp_mega_used,
     )
     match (a_own, a_opp) {
       (None, _) => return -1.0
       (_, None) => return 1.0
-      (Some(ao), Some(ap)) => {
+      (Some(ao_picked), Some(ap_picked)) => {
+        // 技の命中・状態・交代より前。外れてもメガは戻さない (DP turn_start_mega)。
+        let (ao, own_base_next, own_mega_next, own_mega_now) = mc_apply_mega_action(
+          ao_picked,
+          own_base,
+          own_traced,
+          own_protean_locked,
+          own_active,
+          own_hps,
+          own_mega_used,
+        )
+        let (ap, opp_base_next, opp_mega_next, opp_mega_now) = mc_apply_mega_action(
+          ap_picked,
+          opp_base,
+          opp_traced,
+          opp_protean_locked,
+          opp_active,
+          opp_hps,
+          opp_mega_used,
+        )
+        own_base = own_base_next
+        opp_base = opp_base_next
+        own_mega_used = own_mega_next
+        opp_mega_used = opp_mega_next
+        if own_mega_now && own_active < own_megaed.length() {
+          own_megaed[own_active] = true
+        }
+        if opp_mega_now && opp_active < opp_megaed.length() {
+          opp_megaed[opp_active] = true
+        }
+        if own_mega_now || opp_mega_now {
+          own = overlay_traced_team(own_base, own_traced, own_megaed)
+          opp = overlay_traced_team(opp_base, opp_traced, opp_megaed)
+          // しろいハーブ。メガはランクを変えないので、負ランクが残っていない限り no-op。
+          apply_held_item_stat_reset_pair(
+            own,
+            own_active,
+            own_hps,
+            own_ranks,
+            own_item_consumed,
+            opp,
+            opp_active,
+            opp_hps,
+            opp_ranks,
+            opp_item_consumed,
+          )
+        }
         let own_switches = match ao {
           TmSwitch(_) => true
           _ => false
@@ -1565,6 +2370,8 @@ pub fn team_rollout(
         let opp_start_active = opp_active
         let own_start_recharging = own_must_recharge[own_start_active]
         let opp_start_recharging = opp_must_recharge[opp_start_active]
+        let own_two_start = own_two_buf[0]
+        let opp_two_start = opp_two_buf[0]
         // ねこだまし / であいがしら の判定はターン開始時の値を見る。更新はターン末 (Step 4 の前)。
         let own_fresh_at_turn = own_fresh
         let opp_fresh_at_turn = opp_fresh
@@ -1606,6 +2413,23 @@ pub fn team_rollout(
                 foe_hp=own_hps[own_active],
                 foe_max_hp=own[own_active].pokemon.hp,
               ),
+            ) ||
+            (own_confusion > 0 && !own_start_recharging) ||
+            mc_confusion_can_land(
+              opp[opp_active].moves[mj],
+              opp[opp_active],
+              own[own_active],
+              field_state[0],
+              own_protean_locked[own_active],
+            ) ||
+            mc_attract_pending(
+              own_attract,
+              own_hps[own_active],
+              opp_hps[opp_active],
+              own_start_recharging,
+              opp[opp_active].moves[mj],
+              opp[opp_active],
+              own[own_active],
             )
           _ => false
         }
@@ -1627,6 +2451,23 @@ pub fn team_rollout(
                 foe_hp=opp_hps[opp_active],
                 foe_max_hp=opp[opp_active].pokemon.hp,
               ),
+            ) ||
+            (opp_confusion > 0 && !opp_start_recharging) ||
+            mc_confusion_can_land(
+              own[own_active].moves[mi],
+              own[own_active],
+              opp[opp_active],
+              field_state[0],
+              opp_protean_locked[opp_active],
+            ) ||
+            mc_attract_pending(
+              opp_attract,
+              opp_hps[opp_active],
+              own_hps[own_active],
+              opp_start_recharging,
+              own[own_active].moves[mi],
+              own[own_active],
+              opp[opp_active],
             )
           _ => false
         }
@@ -1650,19 +2491,58 @@ pub fn team_rollout(
               own_pending_acc = mc_attempt_accuracy(
                 own[own_active],
                 own[own_active].moves[mi],
-                opp[opp_acc_slot],
+                preview_traced_combatant(
+                  opp[opp_acc_slot], opp_switches, own[own_active].ability,
+                ),
                 weather_state[0],
                 defender_protean=opp_protean_locked[opp_acc_slot],
+                field=field_state[0],
+                two_turn_lock=own_two_buf[0],
+                move_index=mi,
               )
+            } else if own_confusion > 0 {
+              let (st, acts, missed, next, self_hit) = mc_resolve_confused(
+                rng,
+                own_status[own_active],
+                mc_attempt_accuracy(
+                  own[own_active],
+                  own[own_active].moves[mi],
+                  preview_traced_combatant(
+                    opp[opp_acc_slot], opp_switches, own[own_active].ability,
+                  ),
+                  weather_state[0],
+                  defender_protean=opp_protean_locked[opp_acc_slot],
+                  field=field_state[0],
+                  two_turn_lock=own_two_buf[0],
+                  move_index=mi,
+                ),
+                own_thaws,
+                own_confusion,
+              )
+              own_status[own_active] = st
+              own_confusion = next
+              own_attempt_acts = acts
+              own_missed = missed
+              if self_hit {
+                mc_apply_confusion_self_hit(
+                  own_hps, own_active, own[own_active], own_ranks, st,
+                  weather_state[0], field_state[0], own_item_consumed,
+                )
+              }
             } else {
               let (st, acts, missed) = mc_resolve_attempt(
                 own_status[own_active],
                 mc_attempt_accuracy(
                   own[own_active],
                   own[own_active].moves[mi],
-                  opp[opp_acc_slot],
+                  preview_traced_combatant(
+                    opp[opp_acc_slot], opp_switches, own[own_active].ability,
+                  ),
                   weather_state[0],
                   defender_protean=opp_protean_locked[opp_acc_slot],
+                  field=field_state[0],
+                  two_turn_lock=own_two_buf[0],
+                  move_index=mi,
                 ),
                 rng,
                 thaws_user=own_thaws,
@@ -1681,19 +2561,58 @@ pub fn team_rollout(
               opp_pending_acc = mc_attempt_accuracy(
                 opp[opp_active],
                 opp[opp_active].moves[mi],
-                own[own_acc_slot],
+                preview_traced_combatant(
+                  own[own_acc_slot], own_switches, opp[opp_active].ability,
+                ),
                 weather_state[0],
                 defender_protean=own_protean_locked[own_acc_slot],
+                field=field_state[0],
+                two_turn_lock=opp_two_buf[0],
+                move_index=mi,
               )
+            } else if opp_confusion > 0 {
+              let (st, acts, missed, next, self_hit) = mc_resolve_confused(
+                rng,
+                opp_status[opp_active],
+                mc_attempt_accuracy(
+                  opp[opp_active],
+                  opp[opp_active].moves[mi],
+                  preview_traced_combatant(
+                    own[own_acc_slot], own_switches, opp[opp_active].ability,
+                  ),
+                  weather_state[0],
+                  defender_protean=own_protean_locked[own_acc_slot],
+                  field=field_state[0],
+                  two_turn_lock=opp_two_buf[0],
+                  move_index=mi,
+                ),
+                opp_thaws,
+                opp_confusion,
+              )
+              opp_status[opp_active] = st
+              opp_confusion = next
+              opp_attempt_acts = acts
+              opp_missed = missed
+              if self_hit {
+                mc_apply_confusion_self_hit(
+                  opp_hps, opp_active, opp[opp_active], opp_ranks, st,
+                  weather_state[0], field_state[0], opp_item_consumed,
+                )
+              }
             } else {
               let (st, acts, missed) = mc_resolve_attempt(
                 opp_status[opp_active],
                 mc_attempt_accuracy(
                   opp[opp_active],
                   opp[opp_active].moves[mi],
-                  own[own_acc_slot],
+                  preview_traced_combatant(
+                    own[own_acc_slot], own_switches, opp[opp_active].ability,
+                  ),
                   weather_state[0],
                   defender_protean=own_protean_locked[own_acc_slot],
+                  field=field_state[0],
+                  two_turn_lock=opp_two_buf[0],
+                  move_index=mi,
                 ),
                 rng,
                 thaws_user=opp_thaws,
@@ -1713,8 +2632,8 @@ pub fn team_rollout(
         match ao {
           TmSwitch(i) => {
             // 再生力: 出ていく slot。DP の Switch arm と同じく active 更新前。
-            // MC は mega 未モデルなので raw ability + pokemon.hp（megaed=false
-            // の DP と一致）。ひんしの死に出しは helper が HP<=0 で不発にする。
+            // 特性は書き戻し後の raw。HP はメガでも変わらない。
+            // ひんしの死に出しは helper が HP<=0 で不発にする。
             apply_regenerator_on_switch_out(
               own[own_active].ability,
               own_hps,
@@ -1733,7 +2652,17 @@ pub fn team_rollout(
             if own_active < own_protean_locked.length() {
               own_protean_locked[own_active] = ""
             }
+            clear_traced_slot(own_traced, own_active)
             clear_flash_fire_slot(own_flash_fire, own_active)
+            own_confusion = 0
+            own_attract = 0
+            opp_attract = 0
+            own_bind = 0
+            opp_bind = 0
+            own_perish = 0
+            own_prot[0] = 0
+            own_prot[1] = 0
+            own_two_buf[0] = -1
             own_active = i
             reset_ranks(own_ranks)
           }
@@ -1756,11 +2685,36 @@ pub fn team_rollout(
             if opp_active < opp_protean_locked.length() {
               opp_protean_locked[opp_active] = ""
             }
+            clear_traced_slot(opp_traced, opp_active)
             clear_flash_fire_slot(opp_flash_fire, opp_active)
+            opp_confusion = 0
+            own_attract = 0
+            opp_attract = 0
+            own_bind = 0
+            opp_bind = 0
+            opp_perish = 0
+            opp_prot[0] = 0
+            opp_prot[1] = 0
+            opp_two_buf[0] = -1
             opp_active = i
             reset_ranks(opp_ranks)
           }
           _ => ()
+        }
+        // 設置はランクリセットの後、いかくの前。層が 0 なら HP もフラグも変わらない。
+        let mut own_entry_ko = false
+        let mut opp_entry_ko = false
+        if own_switches {
+          own_entry_ko = mc_entry_hazards(
+            hazard_buf, true, own, own_active, own_hps, own_status, own_ranks,
+            weather_state[0],
+          )
+        }
+        if opp_switches {
+          opp_entry_ko = mc_entry_hazards(
+            hazard_buf, false, opp, opp_active, opp_hps, opp_status, opp_ranks,
+            weather_state[0],
+          )
         }
         // 登場時いかく: 双方の switch 解決 (active 更新 + rank reset) が済んだ
         // 後に entrant ごとに 1 回ずつ適用する。両者同時 switch でも相手側の
@@ -1769,28 +2723,104 @@ pub fn team_rollout(
         // では Step 3 の move 解決より前 = 交代→いかく→技 の本家順序 (直後の
         // 物理技は A-1 の rank で計算される)。死に出し (KO 後に
         // greedy_team_action が返す forced TmSwitch) も上と同じ TmSwitch arm を
-        // 通るので追加配線は不要。MC は mega 未モデルなので raw の
-        // combatant.ability で判定する (DP は mega 後実効特性)。
-        if own_switches {
-          apply_intimidate_on_entry(
-            own[own_active].ability,
-            opp[opp_active].ability,
-            opp_ranks,
-            own_ranks,
-            target_type1=opp[opp_active].pokemon.type1,
-            target_type2=opp[opp_active].pokemon.type2,
-          )
+        // 通るので追加配線は不要。特性は書き戻し後の raw
+        // （メガ後特性。メガではいかくを再発動しない）。
+        // 設置でひんしになった側はいかくを撃たない。両方生きているときは従来の分岐。
+        if own_switches && opp_switches {
+          if !own_entry_ko && !opp_entry_ko {
+            match resolve_trace_entries(
+              own_base, own_active, own_megaed, own_status, own_ranks, own_traced,
+              opp_base, opp_active, opp_megaed, opp_status, opp_ranks, opp_traced,
+            ) {
+              None => {
+                apply_intimidate_on_entry(
+                  own[own_active].ability,
+                  opp[opp_active].ability,
+                  opp_ranks,
+                  own_ranks,
+                  target_type1=opp[opp_active].pokemon.type1,
+                  target_type2=opp[opp_active].pokemon.type2,
+                )
+                apply_intimidate_on_entry(
+                  opp[opp_active].ability,
+                  own[own_active].ability,
+                  own_ranks,
+                  opp_ranks,
+                  target_type1=own[own_active].pokemon.type1,
+                  target_type2=own[own_active].pokemon.type2,
+                )
+              }
+              Some(snaps) => {
+                let snap = if snaps.length() >= 2 && rng.boolean() {
+                  snaps[1]
+                } else {
+                  snaps[0]
+                }
+                install_trace_snap(snap, own_ranks, opp_ranks, own_traced, opp_traced)
+              }
+            }
+          } else {
+            if !own_entry_ko {
+              apply_intimidate_on_entry(
+                own[own_active].ability,
+                opp[opp_active].ability,
+                opp_ranks,
+                own_ranks,
+                target_type1=opp[opp_active].pokemon.type1,
+                target_type2=opp[opp_active].pokemon.type2,
+              )
+              apply_trace_after_switch(
+                own_base, own_active, own_megaed, own_traced, own_ranks,
+                opp_base, opp_active, opp_megaed, opp_traced, opp_ranks,
+              )
+            }
+            if !opp_entry_ko {
+              apply_intimidate_on_entry(
+                opp[opp_active].ability,
+                own[own_active].ability,
+                own_ranks,
+                opp_ranks,
+                target_type1=own[own_active].pokemon.type1,
+                target_type2=own[own_active].pokemon.type2,
+              )
+              apply_trace_after_switch(
+                opp_base, opp_active, opp_megaed, opp_traced, opp_ranks,
+                own_base, own_active, own_megaed, own_traced, own_ranks,
+              )
+            }
+          }
+        } else {
+          if own_switches && !own_entry_ko {
+            apply_intimidate_on_entry(
+              own[own_active].ability,
+              opp[opp_active].ability,
+              opp_ranks,
+              own_ranks,
+              target_type1=opp[opp_active].pokemon.type1,
+              target_type2=opp[opp_active].pokemon.type2,
+            )
+            apply_trace_after_switch(
+              own_base, own_active, own_megaed, own_traced, own_ranks,
+              opp_base, opp_active, opp_megaed, opp_traced, opp_ranks,
+            )
+          }
+          if opp_switches && !opp_entry_ko {
+            apply_intimidate_on_entry(
+              opp[opp_active].ability,
+              own[own_active].ability,
+              own_ranks,
+              opp_ranks,
+              target_type1=own[own_active].pokemon.type1,
+              target_type2=own[own_active].pokemon.type2,
+            )
+            apply_trace_after_switch(
+              opp_base, opp_active, opp_megaed, opp_traced, opp_ranks,
+              own_base, own_active, own_megaed, own_traced, own_ranks,
+            )
+          }
         }
-        if opp_switches {
-          apply_intimidate_on_entry(
-            opp[opp_active].ability,
-            own[own_active].ability,
-            own_ranks,
-            opp_ranks,
-            target_type1=own[own_active].pokemon.type1,
-            target_type2=own[own_active].pokemon.type2,
-          )
-        }
+        own = overlay_traced_team(own_base, own_traced, own_megaed)
+        opp = overlay_traced_team(opp_base, opp_traced, opp_megaed)
         // しろいハーブ: 登場時いかく (双方の switch 解決後) の直後に両 active を判定する。
         // 技 (Step 3) より前なので、いかく で下がったランクはこのターンの技に効く前に解除される。
         apply_held_item_stat_reset_pair(
@@ -1809,13 +2839,24 @@ pub fn team_rollout(
           }
           let mv_own = own[own_active].moves[mi_own]
           let mv_opp = opp[opp_active].moves[mi_opp]
-          let base_spe_own = effective_speed(
+          let staged_spe_own = effective_speed(
             own[own_active].pokemon.spe,
             own_ranks[4],
           )
-          let base_spe_opp = effective_speed(
+          let staged_spe_opp = effective_speed(
             opp[opp_active].pokemon.spe,
             opp_ranks[4],
+          )
+          // ランク → スカーフ → まひ。スカーフ以外は staged そのもの。
+          let base_spe_own = speed_after_choice_scarf(
+            staged_spe_own,
+            own[own_active].item,
+            slot_flag(own_item_consumed, own_active),
+          )
+          let base_spe_opp = speed_after_choice_scarf(
+            staged_spe_opp,
+            opp[opp_active].item,
+            slot_flag(opp_item_consumed, opp_active),
           )
           let eff_spe_own = if is_paralyzed(own_status[own_active]) {
             base_spe_own / 2
@@ -1860,16 +2901,47 @@ pub fn team_rollout(
           if own_first {
             // こおり / ひるみ: 先攻 (own) の遅らせた試行は行動時点 (ここ) で振る。先攻はひるまない。
             if own_pending_on {
-              let (st, acts, missed, _) = mc_resolve_pending_attempt(
-                rng,
-                own_status[own_active],
-                own_pending_acc,
-                own_thaws,
-                own_flinch,
-              )
-              own_status[own_active] = st
-              own_attempt_acts = acts
-              own_missed = missed
+              if mc_attract_live(own_attract, own_hps[own_active], opp_hps[opp_active]) &&
+                !own_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_attracted(
+                  rng, own_status[own_active], own_pending_acc, own_thaws, own_confusion,
+                )
+                own_status[own_active] = st
+                own_confusion = next
+                own_attempt_acts = acts
+                own_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    own_hps, own_active, own[own_active], own_ranks, st,
+                    weather_state[0], field_state[0], own_item_consumed,
+                  )
+                }
+              } else if own_confusion > 0 && !own_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_confused(
+                  rng, own_status[own_active], own_pending_acc, own_thaws, own_confusion,
+                )
+                own_status[own_active] = st
+                own_confusion = next
+                own_attempt_acts = acts
+                own_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    own_hps, own_active, own[own_active], own_ranks, st,
+                    weather_state[0], field_state[0], own_item_consumed,
+                  )
+                }
+              } else {
+                let (st, acts, missed, _) = mc_resolve_pending_attempt(
+                  rng,
+                  own_status[own_active],
+                  own_pending_acc,
+                  own_thaws,
+                  own_flinch,
+                )
+                own_status[own_active] = st
+                own_attempt_acts = acts
+                own_missed = missed
+              }
             }
             let mut opp_blocked_mid_turn = false
             // Stage H: Psychic Terrain priority block — own の priority>0 技は
@@ -1931,8 +3003,27 @@ pub fn team_rollout(
                 def_protean_locked=opp_protean_locked[opp_active],
                 def_disguise_intact=opp_intact,
                 atk_flash_fire=flash_fire_lit(own_flash_fire, own_active),
+                track_two_turn=true,
+                two_turn_lock=own_two_buf[0],
+                move_index=mi_own,
+                defender_charged=charged_vanish_name(opp, opp_active, opp_two_buf[0]),
+                lock_out=own_two_buf,
+                defender_guard=opp_prot[1],
+                protect_io=own_prot,
+                contact_hps=own_hps,
+                contact_status=own_status,
+                contact_slot=own_active,
+                attacker_is_own=true,
+                screen_io=screen_buf,
+                hazard_io=hazard_buf,
               )
               opp_hps[opp_active] = res_hp
+              if !res_immune && clears_user_hazards(mv_own.name) {
+                own_bind = 0
+                if own_active < own_leech_seeded.length() {
+                  own_leech_seeded[own_active] = false
+                }
+              }
               mc_thaw_on_fire_hit(opp_status, opp_active, mv_own, weather_state[0], own[own_active].ability, !res_immune && !res_bust && res_hp < before)
               if res_bust && opp_active < opp_disguise_busted.length() {
                 opp_disguise_busted[opp_active] = true
@@ -1946,6 +3037,7 @@ pub fn team_rollout(
                 weather_state, weather_turns_state, field_state, field_turns_state,
                 mv_own, res_eff, immune=res_immune,
                 defender_flash_fire=opp_flash_fire,
+                defender_status=opp_status,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -1972,6 +3064,41 @@ pub fn team_rollout(
                 attacker_ability=own[own_active].ability,
                 defender_protean=opp_protean_locked[opp_active],
               )
+              opp_confusion = mc_apply_confusion(
+                rng,
+                mv_own,
+                opp[opp_active],
+                opp_hps[opp_active],
+                opp_confusion,
+                field_state[0],
+                res_immune,
+                before - res_hp,
+                own[own_active].ability,
+                opp_protean_locked[opp_active],
+              )
+              let (own_attract_next, opp_attract_next) = mc_apply_attract_effects(
+                rng, mv_own,
+                own[own_active], own_hps[own_active], own_attract, own_item_consumed, own_active,
+                opp[opp_active], opp_hps[opp_active], opp_attract, opp_item_consumed, opp_active,
+                res_immune, before - res_hp,
+              )
+              own_attract = own_attract_next
+              opp_attract = opp_attract_next
+              opp_bind = mc_apply_bind(
+                rng, mv_own, opp_hps[opp_active], opp_bind, res_immune,
+              )
+              let (own_perish_n, opp_perish_n) = mc_apply_perish(
+                mv_own,
+                own[own_active],
+                own_hps[own_active],
+                own_perish,
+                opp[opp_active],
+                opp_hps[opp_active],
+                opp_perish,
+                charged_vanish_name(opp, opp_active, opp_two_buf[0]),
+              )
+              own_perish = own_perish_n
+              opp_perish = opp_perish_n
               mc_thaw_target_after_secondary(opp_status, opp_active, mv_own, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -2004,6 +3131,9 @@ pub fn team_rollout(
               }
             }
             if own_missed && own_hps[own_active] > 0 {
+              if breaks_screens(mv_own.name) {
+                mc_clear_defender(screen_buf, true)
+              }
               record_protean_lock(
                 own_protean_locked,
                 own_active,
@@ -2024,19 +3154,50 @@ pub fn team_rollout(
             }
             // こおり: 後攻 (opp) の遅らせた試行は先攻の技の結果を見てから振る。
             if opp_pending_on && opp_hps[opp_active] > 0 && own_hps[own_active] > 0 {
-              let (st, acts, missed, steadfast) = mc_resolve_pending_attempt(
-                rng,
-                opp_status[opp_active],
-                opp_pending_acc,
-                opp_thaws,
-                opp_flinch,
-              )
-              if steadfast {
-                mc_flinch_speed_boost(opp_ranks, opp[opp_active].ability)
+              if mc_attract_live(opp_attract, opp_hps[opp_active], own_hps[own_active]) &&
+                !opp_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_attracted(
+                  rng, opp_status[opp_active], opp_pending_acc, opp_thaws, opp_confusion,
+                )
+                opp_status[opp_active] = st
+                opp_confusion = next
+                opp_attempt_acts = acts
+                opp_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    opp_hps, opp_active, opp[opp_active], opp_ranks, st,
+                    weather_state[0], field_state[0], opp_item_consumed,
+                  )
+                }
+              } else if opp_confusion > 0 && !opp_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_confused(
+                  rng, opp_status[opp_active], opp_pending_acc, opp_thaws, opp_confusion,
+                )
+                opp_status[opp_active] = st
+                opp_confusion = next
+                opp_attempt_acts = acts
+                opp_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    opp_hps, opp_active, opp[opp_active], opp_ranks, st,
+                    weather_state[0], field_state[0], opp_item_consumed,
+                  )
+                }
+              } else {
+                let (st, acts, missed, steadfast) = mc_resolve_pending_attempt(
+                  rng,
+                  opp_status[opp_active],
+                  opp_pending_acc,
+                  opp_thaws,
+                  opp_flinch,
+                )
+                if steadfast {
+                  mc_flinch_speed_boost(opp_ranks, opp[opp_active].ability)
+                }
+                opp_status[opp_active] = st
+                opp_attempt_acts = acts
+                opp_missed = missed
               }
-              opp_status[opp_active] = st
-              opp_attempt_acts = acts
-              opp_missed = missed
             }
             if opp_hps[opp_active] > 0 &&
               own_hps[own_active] > 0 &&
@@ -2103,8 +3264,27 @@ pub fn team_rollout(
                 def_protean_locked=own_protean_locked[own_active],
                 def_disguise_intact=own_intact,
                 atk_flash_fire=flash_fire_lit(opp_flash_fire, opp_active),
+                track_two_turn=true,
+                two_turn_lock=opp_two_buf[0],
+                move_index=mi_opp,
+                defender_charged=charged_vanish_name(own, own_active, own_two_buf[0]),
+                lock_out=opp_two_buf,
+                defender_guard=own_prot[1],
+                protect_io=opp_prot,
+                contact_hps=opp_hps,
+                contact_status=opp_status,
+                contact_slot=opp_active,
+                attacker_is_own=false,
+                screen_io=screen_buf,
+                hazard_io=hazard_buf,
               )
               own_hps[own_active] = res_hp
+              if !res_immune && clears_user_hazards(mv_opp.name) {
+                opp_bind = 0
+                if opp_active < opp_leech_seeded.length() {
+                  opp_leech_seeded[opp_active] = false
+                }
+              }
               mc_thaw_on_fire_hit(own_status, own_active, mv_opp, weather_state[0], opp[opp_active].ability, !res_immune && !res_bust && res_hp < before)
               if res_bust && own_active < own_disguise_busted.length() {
                 own_disguise_busted[own_active] = true
@@ -2118,6 +3298,7 @@ pub fn team_rollout(
                 weather_state, weather_turns_state, field_state, field_turns_state,
                 mv_opp, res_eff, immune=res_immune,
                 defender_flash_fire=own_flash_fire,
+                defender_status=own_status,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -2144,6 +3325,41 @@ pub fn team_rollout(
                 attacker_ability=opp[opp_active].ability,
                 defender_protean=own_protean_locked[own_active],
               )
+              own_confusion = mc_apply_confusion(
+                rng,
+                mv_opp,
+                own[own_active],
+                own_hps[own_active],
+                own_confusion,
+                field_state[0],
+                res_immune,
+                before - res_hp,
+                opp[opp_active].ability,
+                own_protean_locked[own_active],
+              )
+              let (opp_attract_next, own_attract_next) = mc_apply_attract_effects(
+                rng, mv_opp,
+                opp[opp_active], opp_hps[opp_active], opp_attract, opp_item_consumed, opp_active,
+                own[own_active], own_hps[own_active], own_attract, own_item_consumed, own_active,
+                res_immune, before - res_hp,
+              )
+              opp_attract = opp_attract_next
+              own_attract = own_attract_next
+              own_bind = mc_apply_bind(
+                rng, mv_opp, own_hps[own_active], own_bind, res_immune,
+              )
+              let (opp_perish_n, own_perish_n) = mc_apply_perish(
+                mv_opp,
+                opp[opp_active],
+                opp_hps[opp_active],
+                opp_perish,
+                own[own_active],
+                own_hps[own_active],
+                own_perish,
+                charged_vanish_name(own, own_active, own_two_buf[0]),
+              )
+              opp_perish = opp_perish_n
+              own_perish = own_perish_n
               mc_thaw_target_after_secondary(own_status, own_active, mv_opp, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -2153,6 +3369,9 @@ pub fn team_rollout(
               }
             }
             if opp_missed && opp_hps[opp_active] > 0 && !opp_blocked_mid_turn {
+              if breaks_screens(mv_opp.name) {
+                mc_clear_defender(screen_buf, false)
+              }
               record_protean_lock(
                 opp_protean_locked,
                 opp_active,
@@ -2174,16 +3393,47 @@ pub fn team_rollout(
           } else {
             // こおり / ひるみ: 先攻 (opp) の遅らせた試行は行動時点 (ここ) で振る。先攻はひるまない。
             if opp_pending_on {
-              let (st, acts, missed, _) = mc_resolve_pending_attempt(
-                rng,
-                opp_status[opp_active],
-                opp_pending_acc,
-                opp_thaws,
-                opp_flinch,
-              )
-              opp_status[opp_active] = st
-              opp_attempt_acts = acts
-              opp_missed = missed
+              if mc_attract_live(opp_attract, opp_hps[opp_active], own_hps[own_active]) &&
+                !opp_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_attracted(
+                  rng, opp_status[opp_active], opp_pending_acc, opp_thaws, opp_confusion,
+                )
+                opp_status[opp_active] = st
+                opp_confusion = next
+                opp_attempt_acts = acts
+                opp_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    opp_hps, opp_active, opp[opp_active], opp_ranks, st,
+                    weather_state[0], field_state[0], opp_item_consumed,
+                  )
+                }
+              } else if opp_confusion > 0 && !opp_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_confused(
+                  rng, opp_status[opp_active], opp_pending_acc, opp_thaws, opp_confusion,
+                )
+                opp_status[opp_active] = st
+                opp_confusion = next
+                opp_attempt_acts = acts
+                opp_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    opp_hps, opp_active, opp[opp_active], opp_ranks, st,
+                    weather_state[0], field_state[0], opp_item_consumed,
+                  )
+                }
+              } else {
+                let (st, acts, missed, _) = mc_resolve_pending_attempt(
+                  rng,
+                  opp_status[opp_active],
+                  opp_pending_acc,
+                  opp_thaws,
+                  opp_flinch,
+                )
+                opp_status[opp_active] = st
+                opp_attempt_acts = acts
+                opp_missed = missed
+              }
             }
             let mut own_blocked_mid_turn = false
             // Stage H: Psychic Terrain priority block — opp の priority>0 技は
@@ -2244,8 +3494,27 @@ pub fn team_rollout(
                 def_protean_locked=own_protean_locked[own_active],
                 def_disguise_intact=own_intact,
                 atk_flash_fire=flash_fire_lit(opp_flash_fire, opp_active),
+                track_two_turn=true,
+                two_turn_lock=opp_two_buf[0],
+                move_index=mi_opp,
+                defender_charged=charged_vanish_name(own, own_active, own_two_buf[0]),
+                lock_out=opp_two_buf,
+                defender_guard=own_prot[1],
+                protect_io=opp_prot,
+                contact_hps=opp_hps,
+                contact_status=opp_status,
+                contact_slot=opp_active,
+                attacker_is_own=false,
+                screen_io=screen_buf,
+                hazard_io=hazard_buf,
               )
               own_hps[own_active] = res_hp
+              if !res_immune && clears_user_hazards(mv_opp.name) {
+                opp_bind = 0
+                if opp_active < opp_leech_seeded.length() {
+                  opp_leech_seeded[opp_active] = false
+                }
+              }
               mc_thaw_on_fire_hit(own_status, own_active, mv_opp, weather_state[0], opp[opp_active].ability, !res_immune && !res_bust && res_hp < before)
               if res_bust && own_active < own_disguise_busted.length() {
                 own_disguise_busted[own_active] = true
@@ -2259,6 +3528,7 @@ pub fn team_rollout(
                 weather_state, weather_turns_state, field_state, field_turns_state,
                 mv_opp, res_eff, immune=res_immune,
                 defender_flash_fire=own_flash_fire,
+                defender_status=own_status,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -2285,6 +3555,41 @@ pub fn team_rollout(
                 attacker_ability=opp[opp_active].ability,
                 defender_protean=own_protean_locked[own_active],
               )
+              own_confusion = mc_apply_confusion(
+                rng,
+                mv_opp,
+                own[own_active],
+                own_hps[own_active],
+                own_confusion,
+                field_state[0],
+                res_immune,
+                before - res_hp,
+                opp[opp_active].ability,
+                own_protean_locked[own_active],
+              )
+              let (opp_attract_next, own_attract_next) = mc_apply_attract_effects(
+                rng, mv_opp,
+                opp[opp_active], opp_hps[opp_active], opp_attract, opp_item_consumed, opp_active,
+                own[own_active], own_hps[own_active], own_attract, own_item_consumed, own_active,
+                res_immune, before - res_hp,
+              )
+              opp_attract = opp_attract_next
+              own_attract = own_attract_next
+              own_bind = mc_apply_bind(
+                rng, mv_opp, own_hps[own_active], own_bind, res_immune,
+              )
+              let (opp_perish_n, own_perish_n) = mc_apply_perish(
+                mv_opp,
+                opp[opp_active],
+                opp_hps[opp_active],
+                opp_perish,
+                own[own_active],
+                own_hps[own_active],
+                own_perish,
+                charged_vanish_name(own, own_active, own_two_buf[0]),
+              )
+              opp_perish = opp_perish_n
+              own_perish = own_perish_n
               mc_thaw_target_after_secondary(own_status, own_active, mv_opp, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -2317,6 +3622,9 @@ pub fn team_rollout(
               }
             }
             if opp_missed && opp_hps[opp_active] > 0 {
+              if breaks_screens(mv_opp.name) {
+                mc_clear_defender(screen_buf, false)
+              }
               record_protean_lock(
                 opp_protean_locked,
                 opp_active,
@@ -2337,19 +3645,50 @@ pub fn team_rollout(
             }
             // こおり: 後攻 (own) の遅らせた試行は先攻の技の結果を見てから振る。
             if own_pending_on && own_hps[own_active] > 0 && opp_hps[opp_active] > 0 {
-              let (st, acts, missed, steadfast) = mc_resolve_pending_attempt(
-                rng,
-                own_status[own_active],
-                own_pending_acc,
-                own_thaws,
-                own_flinch,
-              )
-              if steadfast {
-                mc_flinch_speed_boost(own_ranks, own[own_active].ability)
+              if mc_attract_live(own_attract, own_hps[own_active], opp_hps[opp_active]) &&
+                !own_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_attracted(
+                  rng, own_status[own_active], own_pending_acc, own_thaws, own_confusion,
+                )
+                own_status[own_active] = st
+                own_confusion = next
+                own_attempt_acts = acts
+                own_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    own_hps, own_active, own[own_active], own_ranks, st,
+                    weather_state[0], field_state[0], own_item_consumed,
+                  )
+                }
+              } else if own_confusion > 0 && !own_flinch {
+                let (st, acts, missed, next, self_hit) = mc_resolve_confused(
+                  rng, own_status[own_active], own_pending_acc, own_thaws, own_confusion,
+                )
+                own_status[own_active] = st
+                own_confusion = next
+                own_attempt_acts = acts
+                own_missed = missed
+                if self_hit {
+                  mc_apply_confusion_self_hit(
+                    own_hps, own_active, own[own_active], own_ranks, st,
+                    weather_state[0], field_state[0], own_item_consumed,
+                  )
+                }
+              } else {
+                let (st, acts, missed, steadfast) = mc_resolve_pending_attempt(
+                  rng,
+                  own_status[own_active],
+                  own_pending_acc,
+                  own_thaws,
+                  own_flinch,
+                )
+                if steadfast {
+                  mc_flinch_speed_boost(own_ranks, own[own_active].ability)
+                }
+                own_status[own_active] = st
+                own_attempt_acts = acts
+                own_missed = missed
               }
-              own_status[own_active] = st
-              own_attempt_acts = acts
-              own_missed = missed
             }
             if own_hps[own_active] > 0 &&
               opp_hps[opp_active] > 0 &&
@@ -2414,8 +3753,27 @@ pub fn team_rollout(
                 def_protean_locked=opp_protean_locked[opp_active],
                 def_disguise_intact=opp_intact,
                 atk_flash_fire=flash_fire_lit(own_flash_fire, own_active),
+                track_two_turn=true,
+                two_turn_lock=own_two_buf[0],
+                move_index=mi_own,
+                defender_charged=charged_vanish_name(opp, opp_active, opp_two_buf[0]),
+                lock_out=own_two_buf,
+                defender_guard=opp_prot[1],
+                protect_io=own_prot,
+                contact_hps=own_hps,
+                contact_status=own_status,
+                contact_slot=own_active,
+                attacker_is_own=true,
+                screen_io=screen_buf,
+                hazard_io=hazard_buf,
               )
               opp_hps[opp_active] = res_hp
+              if !res_immune && clears_user_hazards(mv_own.name) {
+                own_bind = 0
+                if own_active < own_leech_seeded.length() {
+                  own_leech_seeded[own_active] = false
+                }
+              }
               mc_thaw_on_fire_hit(opp_status, opp_active, mv_own, weather_state[0], own[own_active].ability, !res_immune && !res_bust && res_hp < before)
               if res_bust && opp_active < opp_disguise_busted.length() {
                 opp_disguise_busted[opp_active] = true
@@ -2429,6 +3787,7 @@ pub fn team_rollout(
                 weather_state, weather_turns_state, field_state, field_turns_state,
                 mv_own, res_eff, immune=res_immune,
                 defender_flash_fire=opp_flash_fire,
+                defender_status=opp_status,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -2455,6 +3814,41 @@ pub fn team_rollout(
                 attacker_ability=own[own_active].ability,
                 defender_protean=opp_protean_locked[opp_active],
               )
+              opp_confusion = mc_apply_confusion(
+                rng,
+                mv_own,
+                opp[opp_active],
+                opp_hps[opp_active],
+                opp_confusion,
+                field_state[0],
+                res_immune,
+                before - res_hp,
+                own[own_active].ability,
+                opp_protean_locked[opp_active],
+              )
+              let (own_attract_next, opp_attract_next) = mc_apply_attract_effects(
+                rng, mv_own,
+                own[own_active], own_hps[own_active], own_attract, own_item_consumed, own_active,
+                opp[opp_active], opp_hps[opp_active], opp_attract, opp_item_consumed, opp_active,
+                res_immune, before - res_hp,
+              )
+              own_attract = own_attract_next
+              opp_attract = opp_attract_next
+              opp_bind = mc_apply_bind(
+                rng, mv_own, opp_hps[opp_active], opp_bind, res_immune,
+              )
+              let (own_perish_n, opp_perish_n) = mc_apply_perish(
+                mv_own,
+                own[own_active],
+                own_hps[own_active],
+                own_perish,
+                opp[opp_active],
+                opp_hps[opp_active],
+                opp_perish,
+                charged_vanish_name(opp, opp_active, opp_two_buf[0]),
+              )
+              own_perish = own_perish_n
+              opp_perish = opp_perish_n
               mc_thaw_target_after_secondary(opp_status, opp_active, mv_own, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -2464,6 +3858,9 @@ pub fn team_rollout(
               }
             }
             if own_missed && own_hps[own_active] > 0 && !own_blocked_mid_turn {
+              if breaks_screens(mv_own.name) {
+                mc_clear_defender(screen_buf, true)
+              }
               record_protean_lock(
                 own_protean_locked,
                 own_active,
@@ -2483,7 +3880,7 @@ pub fn team_rollout(
               }
             }
           }
-        } else if !own_switches {
+        } else if !own_switches && !opp_entry_ko {
           let mi_own = match ao {
             TmUseMove(i) => i
             _ => -1
@@ -2548,8 +3945,27 @@ pub fn team_rollout(
               def_protean_locked=opp_protean_locked[opp_active],
               def_disguise_intact=opp_intact,
               atk_flash_fire=flash_fire_lit(own_flash_fire, own_active),
+              track_two_turn=true,
+              two_turn_lock=own_two_buf[0],
+              move_index=mi_own,
+              defender_charged=charged_vanish_name(opp, opp_active, opp_two_buf[0]),
+              lock_out=own_two_buf,
+              defender_guard=opp_prot[1],
+              protect_io=own_prot,
+              contact_hps=own_hps,
+              contact_status=own_status,
+              contact_slot=own_active,
+              attacker_is_own=true,
+              screen_io=screen_buf,
+                hazard_io=hazard_buf,
             )
             opp_hps[opp_active] = res_hp
+            if !res_immune && clears_user_hazards(mv_own.name) {
+              own_bind = 0
+              if own_active < own_leech_seeded.length() {
+                own_leech_seeded[own_active] = false
+              }
+            }
             mc_thaw_on_fire_hit(opp_status, opp_active, mv_own, weather_state[0], own[own_active].ability, !res_immune && !res_bust && res_hp < before)
             if res_bust && opp_active < opp_disguise_busted.length() {
               opp_disguise_busted[opp_active] = true
@@ -2563,6 +3979,7 @@ pub fn team_rollout(
               weather_state, weather_turns_state, field_state, field_turns_state,
               mv_own, res_eff, immune=res_immune,
               defender_flash_fire=opp_flash_fire,
+                defender_status=opp_status,
             )
             apply_held_item_stat_reset_pair(
               own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -2589,6 +4006,41 @@ pub fn team_rollout(
               attacker_ability=own[own_active].ability,
               defender_protean=opp_protean_locked[opp_active],
             )
+            opp_confusion = mc_apply_confusion(
+              rng,
+              mv_own,
+              opp[opp_active],
+              opp_hps[opp_active],
+              opp_confusion,
+              field_state[0],
+              res_immune,
+              before - res_hp,
+              own[own_active].ability,
+              opp_protean_locked[opp_active],
+            )
+            let (own_attract_next, opp_attract_next) = mc_apply_attract_effects(
+              rng, mv_own,
+              own[own_active], own_hps[own_active], own_attract, own_item_consumed, own_active,
+              opp[opp_active], opp_hps[opp_active], opp_attract, opp_item_consumed, opp_active,
+              res_immune, before - res_hp,
+            )
+            own_attract = own_attract_next
+            opp_attract = opp_attract_next
+            opp_bind = mc_apply_bind(
+              rng, mv_own, opp_hps[opp_active], opp_bind, res_immune,
+            )
+            let (own_perish_n, opp_perish_n) = mc_apply_perish(
+              mv_own,
+              own[own_active],
+              own_hps[own_active],
+              own_perish,
+              opp[opp_active],
+              opp_hps[opp_active],
+              opp_perish,
+              charged_vanish_name(opp, opp_active, opp_two_buf[0]),
+            )
+            own_perish = own_perish_n
+            opp_perish = opp_perish_n
             mc_thaw_target_after_secondary(opp_status, opp_active, mv_own, !res_immune && !res_bust && res_hp < before)
             if all_ko(own_hps) {
               return -1.0
@@ -2598,6 +4050,9 @@ pub fn team_rollout(
             }
           }
           if own_missed && own_hps[own_active] > 0 {
+            if breaks_screens(mv_own.name) {
+              mc_clear_defender(screen_buf, true)
+            }
             record_protean_lock(
               own_protean_locked,
               own_active,
@@ -2616,7 +4071,7 @@ pub fn team_rollout(
               return -1.0
             }
           }
-        } else if !opp_switches {
+        } else if !opp_switches && !own_entry_ko {
           let mi_opp = match ap {
             TmUseMove(i) => i
             _ => -1
@@ -2681,8 +4136,27 @@ pub fn team_rollout(
               def_protean_locked=own_protean_locked[own_active],
               def_disguise_intact=own_intact,
               atk_flash_fire=flash_fire_lit(opp_flash_fire, opp_active),
+              track_two_turn=true,
+              two_turn_lock=opp_two_buf[0],
+              move_index=mi_opp,
+              defender_charged=charged_vanish_name(own, own_active, own_two_buf[0]),
+              lock_out=opp_two_buf,
+              defender_guard=own_prot[1],
+              protect_io=opp_prot,
+              contact_hps=opp_hps,
+              contact_status=opp_status,
+              contact_slot=opp_active,
+              attacker_is_own=false,
+              screen_io=screen_buf,
+                hazard_io=hazard_buf,
             )
             own_hps[own_active] = res_hp
+            if !res_immune && clears_user_hazards(mv_opp.name) {
+              opp_bind = 0
+              if opp_active < opp_leech_seeded.length() {
+                opp_leech_seeded[opp_active] = false
+              }
+            }
             mc_thaw_on_fire_hit(own_status, own_active, mv_opp, weather_state[0], opp[opp_active].ability, !res_immune && !res_bust && res_hp < before)
             if res_bust && own_active < own_disguise_busted.length() {
               own_disguise_busted[own_active] = true
@@ -2696,6 +4170,7 @@ pub fn team_rollout(
               weather_state, weather_turns_state, field_state, field_turns_state,
               mv_opp, res_eff, immune=res_immune,
               defender_flash_fire=own_flash_fire,
+                defender_status=own_status,
             )
             apply_held_item_stat_reset_pair(
               own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -2722,6 +4197,41 @@ pub fn team_rollout(
               attacker_ability=opp[opp_active].ability,
               defender_protean=own_protean_locked[own_active],
             )
+            own_confusion = mc_apply_confusion(
+              rng,
+              mv_opp,
+              own[own_active],
+              own_hps[own_active],
+              own_confusion,
+              field_state[0],
+              res_immune,
+              before - res_hp,
+              opp[opp_active].ability,
+              own_protean_locked[own_active],
+            )
+            let (opp_attract_next, own_attract_next) = mc_apply_attract_effects(
+              rng, mv_opp,
+              opp[opp_active], opp_hps[opp_active], opp_attract, opp_item_consumed, opp_active,
+              own[own_active], own_hps[own_active], own_attract, own_item_consumed, own_active,
+              res_immune, before - res_hp,
+            )
+            opp_attract = opp_attract_next
+            own_attract = own_attract_next
+            own_bind = mc_apply_bind(
+              rng, mv_opp, own_hps[own_active], own_bind, res_immune,
+            )
+            let (opp_perish_n, own_perish_n) = mc_apply_perish(
+              mv_opp,
+              opp[opp_active],
+              opp_hps[opp_active],
+              opp_perish,
+              own[own_active],
+              own_hps[own_active],
+              own_perish,
+              charged_vanish_name(own, own_active, own_two_buf[0]),
+            )
+            opp_perish = opp_perish_n
+            own_perish = own_perish_n
             mc_thaw_target_after_secondary(own_status, own_active, mv_opp, !res_immune && !res_bust && res_hp < before)
             if all_ko(own_hps) {
               return -1.0
@@ -2731,6 +4241,9 @@ pub fn team_rollout(
             }
           }
           if opp_missed && opp_hps[opp_active] > 0 {
+            if breaks_screens(mv_opp.name) {
+              mc_clear_defender(screen_buf, false)
+            }
             record_protean_lock(
               opp_protean_locked,
               opp_active,
@@ -2768,6 +4281,51 @@ pub fn team_rollout(
         // None は None のまま (未指定の入力を追跡し始めない)。
         own_fresh = fresh_after_switch(own_fresh_at_turn, own_switches)
         opp_fresh = fresh_after_switch(opp_fresh_at_turn, opp_switches)
+        // スカーフの固定。交代後の active を渡しても Switch は -1。技のときは
+        // active は変わっていない。リチャージ開始ターンは前の固定を残す。
+        own_choice = choice_lock_after_action(
+          own_choice,
+          team_action_kind(ao),
+          own[own_active].item,
+          slot_flag(own_item_consumed, own_active),
+          own_start_recharging,
+        )
+        opp_choice = choice_lock_after_action(
+          opp_choice,
+          team_action_kind(ap),
+          opp[opp_active].item,
+          slot_flag(opp_item_consumed, opp_active),
+          opp_start_recharging,
+        )
+        // ターン開始時に溜めていて、解放も交代もしていないなら外す。
+        // 開始が -1 の新規の溜めは buf に残っているので触らない。
+        if own_two_start >= 0 && own_two_buf[0] == own_two_start {
+          own_two_buf[0] = -1
+        }
+        if opp_two_start >= 0 && opp_two_buf[0] == opp_two_start {
+          opp_two_buf[0] = -1
+        }
+        // まもるを成功させていなければ stall を戻す。旗はターンを跨がない。
+        // 両方 0 のときは代入しても値は変わらない。
+        if own_prot[1] == 0 {
+          own_prot[0] = 0
+        }
+        if opp_prot[1] == 0 {
+          opp_prot[0] = 0
+        }
+        own_prot[1] = 0
+        opp_prot[1] = 0
+        // キーのみ / ラムのみ。こんらんのときだけ消費する。
+        if own_confusion > 0 {
+          own_confusion = mc_cure_confusion_berry(
+            own, own_active, own_item_consumed, own_confusion,
+          )
+        }
+        if opp_confusion > 0 {
+          opp_confusion = mc_cure_confusion_berry(
+            opp, opp_active, opp_item_consumed, opp_confusion,
+          )
+        }
         // Step 4: end-of-turn — Gen9 公式順序で適用する。DP 側 `apply_eot`
         // (switching_game_effects.mbt) と同じ順序を保つことで、MC と DP の
         // 意味論 parity を保証する。順序:
@@ -2936,12 +4494,60 @@ pub fn team_rollout(
         opp_hps[opp_active] = new_opp_hp
         opp_status[opp_active] = new_opp_st
 
+        // === Step 4.45: バインド ===
+        // DP `apply_eot` の step 4-bis と同じ関数。両方 0 のときは HP を書かない。
+        // 特性は書き戻し後の raw。分母は slip と同じ HP プール。
+        if own_bind > 0 || opp_bind > 0 {
+          let (hp_m, hp_o, b_m, b_o) = apply_bind_eot_pair(
+            own_bind,
+            opp_bind,
+            own_hps[own_active],
+            opp_hps[opp_active],
+            status_slip_max_hp(own_c),
+            status_slip_max_hp(opp_c),
+            own_c.ability,
+            opp_c.ability,
+            own_c.item,
+            opp_c.item,
+          )
+          own_hps[own_active] = hp_m
+          opp_hps[opp_active] = hp_o
+          own_bind = b_m
+          opp_bind = b_o
+        }
+
         // === Step 4.5: ねがいごと (Wish) 発動 (atomic tick + activate) ===
         // 共通 helper `tick_and_fire_wish_inplace` に集約 (DP 側 `apply_eot`
         // Step 5 と semantics 一致)。テスト (`_wbtest.mbt`) からも同じ helper
         // を呼んで HP の実加算を直接観測できる。
         tick_and_fire_wish_inplace(own_wish_turns, own_hps, own_active, own)
         tick_and_fire_wish_inplace(opp_wish_turns, opp_hps, opp_active, opp)
+
+        // ほろびのうた。両方 0 のときは HP を書かない。DP の apply_eot と同じ位置。
+        if own_perish > 0 || opp_perish > 0 {
+          let (hp_m, hp_o, c_m, c_o) = apply_perish_eot_pair(
+            own_perish,
+            opp_perish,
+            own_hps[own_active],
+            opp_hps[opp_active],
+            own[own_active],
+            opp[opp_active],
+            false,
+            false,
+            own_ranks,
+            opp_ranks,
+            is_paralyzed(own_status[own_active]),
+            is_paralyzed(opp_status[opp_active]),
+            slot_flag(own_item_consumed, own_active),
+            slot_flag(opp_item_consumed, opp_active),
+            perish_other_alive(own_hps, own_active),
+            perish_other_alive(opp_hps, opp_active),
+          )
+          own_hps[own_active] = hp_m
+          opp_hps[opp_active] = hp_o
+          own_perish = c_m
+          opp_perish = c_o
+        }
 
         // === Step 4.6: 天候カウンタ tick ===
         // weather_turns_left > 0 ならデクリメント、0 になった瞬間に
@@ -2974,6 +4580,8 @@ pub fn team_rollout(
             field_turns_state[0] = dec
           }
         }
+        // 壁は天候・フィールドのあと。0 のときは関数内で何もしない。
+        mc_tick_screens(screen_buf)
         // しろいハーブ: 残り HP 処理 (Showdown onResidual)。EOT はランクを変えないので
         // 実到達では no-op。DP の apply_eot と同じ判定点を置く。
         apply_held_item_stat_reset_pair(

@@ -35,6 +35,7 @@ fn flchm_move(
     weather_set: None,
     field_set: None,
     flinch_chance,
+    confusion_chance: 0,
   }
 }
 
@@ -84,6 +85,7 @@ fn flchm_cmb(
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
   }
 }
 

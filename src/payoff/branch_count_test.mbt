@@ -65,6 +65,7 @@ fn bc_move(
     weather_set: None,
     field_set: None,
     flinch_chance: 0,
+    confusion_chance: 0,
   }
 }
 
@@ -87,6 +88,7 @@ fn bc_combatant(
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: @payoff.Gender::Unknown,
   }
 }
 

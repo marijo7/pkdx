@@ -106,6 +106,7 @@ test "build_input_with_ranks: weather~ argument threads into DamageCalcInput.wea
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
   }
   let mv : @model.Move = {
     name: "かえんほうしゃ",
@@ -126,6 +127,7 @@ test "build_input_with_ranks: weather~ argument threads into DamageCalcInput.wea
     weather_set: None,
     field_set: None,
     flinch_chance: 0,
+    confusion_chance: 0,
   }
   // Default (no weather~) must remain Weather::None so the existing 13
   // fixtures and 1078-test baseline stay green without churn.
@@ -208,6 +210,7 @@ test "build_input_with_ranks: field~ argument threads into DamageCalcInput.field
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
   }
   let mv : @model.Move = {
     name: "10まんボルト",
@@ -228,6 +231,7 @@ test "build_input_with_ranks: field~ argument threads into DamageCalcInput.field
     weather_set: None,
     field_set: None,
     flinch_chance: 0,
+    confusion_chance: 0,
   }
   // Default (no field~) must remain Field::None so existing fixtures stay
   // green without per-call churn.

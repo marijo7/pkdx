@@ -154,6 +154,59 @@ pub(all) struct SwitchingGameState {
   // ターン外の状態では常に false (DP のキャッシュ鍵もこの前提で同一になる)。
   my_flinched : Bool
   opp_flinched : Bool
+  // こんらん (揮発。major status とは独立)。0 = こんらんしていない。
+  // 値は行動前のカウンタ (Showdown `random(2, 6)` と同じ 2..5)。行動時に 1 減らし、
+  // 0 になったら自傷抽選をせず解除する。交代で 0。控えには持たない (場のアクティブだけ)。
+  my_confusion : Int
+  opp_confusion : Int
+  // メロメロ (揮発。major status ともこんらんとも独立)。0 = していない。1 = している。
+  // ターン数は無い。付与した側が場にいるあいだ、行動前に 50% で技を出せない。
+  // 交代 (付与された側も付与した側も) で 0。控えには持たない。シングルの付与元は相手。
+  my_attract : Int
+  opp_attract : Int
+  // バインド (揮発。major status とも独立)。0 = していない。
+  // 値は残りのターン終了ダメージ回数 (付与時 4 か 5)。EOT で 1 減らし、0 で解除。
+  // 交代 (付与された側も付与した側も) で 0。控えには持たない。シングルの付与元は相手。
+  my_bind : Int
+  opp_bind : Int
+  // こだわりスカーフの技固定。-1 は未固定。スカーフ以外は -1 のまま。
+  // 交代するか持ち物を失うと -1。詳細は choice_item.mbt。
+  my_choice : Int
+  opp_choice : Int
+  // 2ターン技の溜め。-1 は溜めていない。0 以上は次に撃つ技 index。
+  // 姿隠しの種類は技名から引く。詳細は two_turn.mbt。
+  my_two_turn : Int
+  opp_two_turn : Int
+  // まもる系の連続カウンタ。0 は次が初回 (確率 1)。詳細は protect.mbt。
+  // フィールド初期値は無い。完全リテラルは 0 を書き、`{ ..state }` はコピーする。
+  my_stall : Int
+  opp_stall : Int
+  // このターンに成功した守りの種類。0 は無し。ターン末で 0 に戻す。
+  my_protect : Int
+  opp_protect : Int
+  // 壁の残りターン。0 は無し。交代しても残る。詳細は screen.mbt。
+  // フィールド初期値は 0。完全リテラルは 0 を書き、`{ ..state }` はコピーする。
+  my_reflect : Int
+  opp_reflect : Int
+  my_light : Int
+  opp_light : Int
+  my_aurora : Int
+  opp_aurora : Int
+  // 設置技のサイド状態。交代しても残る。0 は無し。詳細は hazard.mbt。
+  // ステルスロック / ねばねばネットは 0 か 1。まきびしは 0..3。どくびしは 0..2。
+  // フィールド初期値は 0。完全リテラルは 0 を書き、`{ ..state }` はコピーする。
+  my_stealth : Int
+  opp_stealth : Int
+  my_spikes : Int
+  opp_spikes : Int
+  my_toxic : Int
+  opp_toxic : Int
+  my_web : Int
+  opp_web : Int
+  // ほろびのうたの残カウント。0 は付いていない。場のアクティブだけ。
+  // 交代した側は 0。詳細は perish.mbt。ダメージ計算には使わない。
+  my_perish : Int
+  opp_perish : Int
   // ねこだまし (WAZAINFO_SYN_252) の「登場後の最初の技」ゲート。
   // `None` は未指定 (select の既定)。失敗もひるみも掛けず、交代しても None のまま。
   // バトル開始のリードで撃たせるときは呼び出し側が Some(true) を渡す。
@@ -161,6 +214,11 @@ pub(all) struct SwitchingGameState {
   my_fresh : Bool?
   opp_fresh : Bool?
   turn : Int
+  // トレースでコピーした特性。"" はその slot が素の特性のまま。
+  // 長さ 0 は未追跡（旧 fixture）。書き込みも、コピーしたいかくも no-op。
+  // 交代で出ていく slot と、そのターンにメガ進化した slot は "" に戻す。
+  my_traced : Array[String]
+  opp_traced : Array[String]
 } derive(Debug, Eq, Hash)
 
 ///|
@@ -546,6 +604,8 @@ fn effective_combatant(
         stat_points: c.stat_points,
         actual_stats: post_mega_actual_stats,
         ivs: c.ivs,
+        // 表示名がメガ名に変わる前の性別を残す (メガニャオニクスは名前だけでは決まらない)。
+        gender: resolve_gender(c),
       }
     }
     _ => c
@@ -771,6 +831,7 @@ fn compute_mean_damage(
   def_disguise_intact? : Bool = false,
   atk_flash_fire? : Bool = false,
   def_flash_fire? : Bool = false,
+  wall? : @model.Wall = @model.Wall::NoWall,
 ) -> Int {
   weighted_mean_floor(
     compute_damage_variants(
@@ -788,6 +849,7 @@ fn compute_mean_damage(
       def_disguise_intact~,
       atk_flash_fire~,
       def_flash_fire~,
+      wall~,
     ),
   )
 }
@@ -820,6 +882,7 @@ fn compute_damage_variants(
   def_disguise_intact? : Bool = false,
   atk_flash_fire? : Bool = false,
   def_flash_fire? : Bool = false,
+  wall? : @model.Wall = @model.Wall::NoWall,
 ) -> Array[@model.DamageOutcome] {
   // Status moves and zero-power moves never deal damage. Mirror the early
   // return in `mean_damage_cached` so the variants pipeline does not invent
@@ -891,6 +954,7 @@ fn compute_damage_variants(
       weather~,
       field~,
       protean_consumed~,
+      wall~,
     ),
   )
   if r.is_immune {
@@ -1377,6 +1441,31 @@ fn apply_damage_variants_fanout(
           attacker_ability=atk_break_ability,
         )
       },
+      // こんらん。chance が 0 の技は同じ state を確率 1 で返す。
+      fn(s) {
+        maybe_apply_confusion_fanout(
+          s,
+          target_is_me,
+          target_slot,
+          defender_team,
+          secondary_move,
+          hits_count=outcome.hits_count,
+          attacker_ability=atk_break_ability,
+        )
+      },
+      // メロメロ。技名が違うときは同じ state を確率 1 で返す。
+      fn(s) {
+        maybe_apply_attract_fanout(
+          s,
+          target_is_me,
+          target_slot,
+          attacker_slot,
+          attacker_team,
+          defender_team,
+          attacker_move,
+          attacker_ability=atk_break_ability,
+        )
+      },
       // こおり: 解凍技 (Scald / Scorching Sands 等) は命中後に相手を解凍する。Showdown
       // `onAfterMoveSecondary` と同順なので、凍っている間は二次効果の状態異常は付かない。
       fn(s) {
@@ -1397,6 +1486,24 @@ fn apply_damage_variants_fanout(
           attacker_move,
           hits_count=Some(outcome.hits_count),
         )
+      },
+      // メロメロボディ。特性が違うときは同じ state を確率 1 で返す。
+      // 接触特性の categorical roll には混ぜない (まひ等の加算順を変えない)。
+      fn(s) {
+        maybe_apply_cute_charm_fanout(
+          s,
+          attacker_is_me,
+          attacker_slot,
+          target_slot,
+          attacker_team,
+          defender_team,
+          attacker_move,
+          hits_count=outcome.hits_count,
+        )
+      },
+      // バインド。技名が違うときは同じ state を確率 1 で返す。
+      fn(s) {
+        maybe_apply_bind_fanout(s, target_is_me, target_slot, attacker_move)
       },
     ])
     for j = 0; j < sub.length(); j = j + 1 {
@@ -2112,6 +2219,7 @@ fn status_move_fails_on_foe(
   mv : @model.Move,
   def : Combatant,
   weather : @model.Weather,
+  field? : @model.Field = @model.Field::None,
 ) -> Bool {
   if mv.category != @model.Status {
     return false
@@ -2142,6 +2250,9 @@ fn status_move_fails_on_foe(
     if e1 == 0 || e2 == 0 {
       return true
     }
+  }
+  if pure_confusion_move_blocked(atk.ability, def, field, mv) {
+    return true
   }
   match mv.status_effect {
     None => false
@@ -2186,6 +2297,11 @@ fn move_skips_accuracy(
   attacker_mega_trigger : Bool,
   defender_mega_trigger : Bool,
 ) -> Bool {
+  // waza.json の accuracy 101 は必中。101/100 は命中枝が 1.01 になるので、
+  // ほろびのうただけ 100 扱いにする。他の技の命中は変えない。
+  if is_perish_song(mv.name) {
+    return true
+  }
   match effective_hit_pair(
     state,
     attacker_is_me,
@@ -2212,7 +2328,9 @@ fn move_skips_accuracy(
         def_eff.pokemon.type1,
         def_eff.pokemon.type2,
       ) ||
-      status_move_fails_on_foe(atk_eff, mv, def_eff, state.weather)
+      status_move_fails_on_foe(
+        atk_eff, mv, def_eff, state.weather, field=state.field,
+      )
     }
   }
 }

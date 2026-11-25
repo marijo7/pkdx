@@ -173,6 +173,8 @@ fn parse_move_json(j : Json, ctx : String) -> @model.Move raise NashCliError {
       }
       // ひるみ確率 (%)。省略は 0 (ひるみなし)。DB 経路は move_meta.flinch_chance (m019)。
       let flinch_chance = parse_int_field_or(m, "flinch_chance", 0)
+      // こんらん確率 (%)。省略は 0。DB 経路は move_meta.confusion_chance (m022)。
+      let confusion_chance = parse_int_field_or(m, "confusion_chance", 0)
       let recoil_num = match m.get("recoil_num") {
         Some(Number(n, ..)) => n.to_int()
         _ => 0
@@ -263,6 +265,7 @@ fn parse_move_json(j : Json, ctx : String) -> @model.Move raise NashCliError {
         weather_set,
         field_set,
         flinch_chance,
+        confusion_chance,
       }
     }
     _ => raise InvalidJson(ctx + " must be an object")
@@ -493,6 +496,7 @@ fn parse_combatant_json(
             weather_set: None,
             field_set: None,
             flinch_chance: 0,
+            confusion_chance: 0,
           })
           for i in 0..<arr.length() {
             out[i] = parse_move_json(
@@ -512,6 +516,7 @@ fn parse_combatant_json(
       let stat_points = parse_stat_points_field(m)
       let actual_stats = parse_actual_stats_field(m)
       let ivs = parse_ivs_field(m)
+      let gender = parse_gender_field(m, ctx)
       {
         pokemon: poke,
         moves,
@@ -524,6 +529,7 @@ fn parse_combatant_json(
         stat_points,
         actual_stats,
         ivs,
+        gender,
       }
     }
     _ => raise InvalidJson(ctx + " must be an object")
@@ -699,6 +705,27 @@ fn mk_empty_combatant() -> Combatant {
     stat_points: None,
     actual_stats: None,
     ivs: None,
+    gender: Gender::Unknown,
+  }
+}
+
+///|
+/// `gender`: `"オス"` / `"メス"` / `"不明"`。欠損は `Unknown` で、
+/// 名前の固定性別 (`resolve_gender`) に任せる。未知の文字列は失敗させる。
+fn parse_gender_field(
+  m : Map[String, Json],
+  ctx : String,
+) -> Gender raise NashCliError {
+  match m.get("gender") {
+    None | Some(Null) => Gender::Unknown
+    Some(String("")) | Some(String("不明")) => Gender::Unknown
+    Some(String("オス")) => Gender::Male
+    Some(String("メス")) => Gender::Female
+    Some(String(s)) =>
+      raise InvalidJson(
+        ctx + ".gender: unknown gender " + s + " (expected オス / メス / 不明)",
+      )
+    Some(_) => raise InvalidJson(ctx + ".gender must be a string")
   }
 }
 
