@@ -1,0 +1,2076 @@
+///|
+/// ダブルの 1 ターン評価。シングルの `SwitchingGameState` / `transition_with_cache`
+/// / `build_input_with_ranks` は使わない。
+///
+/// 解決順: 交代を先に行い、その後に技を優先度の高い順、同優先度は素早さの速い順。
+/// 優先度はターン開始時の `effective_priority`（いたずらごころ / はやてのつばさ）。
+/// 素早さは `effective_speed` に未消費のこだわりスカーフを掛け、まひならさらに
+/// 1/2 する。メガシンカは交代のあと、いかくとこの値を読む前に確定する
+/// （`double_mega.mbt`）。行動順はその時点の値でターン中固定する。
+/// 同優先度かつ同素早さは、シングルが 2 者の両順序を 0.5 ずつ平均するのと同じく、
+/// その同速グループの全順列を等確率で平均する。
+/// 値は状態ではなく終端値の平均。
+///
+/// ダメージは `build_input_with_ranks` の結果に `is_double: true` だけを足して
+/// `calc_damage` し、16 ロールと連続技 variant はシングルと同じ
+/// `weighted_mean_floor` で 1 つの整数にする。命中は `accuracy/100` でその整数を
+/// 入れる枝と 0 の枝に分け、終端値を確率で平均する（ダメージに命中率を掛けて
+/// から 1 回引くのではない）。
+///
+/// target 0 で選んだ相手がすでにひんしのときは、生きている相手が 1 体ならそこへ
+/// 振り替える。champout `50e7233` の `wazatarget.json` / `btl_target_select.json`
+/// は範囲の名前だけで、ひんし時の振り替え文は無い。Showdown `Battle#getTarget` /
+/// `getRandomTarget`（doubles は `randomFoe`）に合わせる。相手が残っていなければ
+/// 当たらない。target 1 で味方がひんしのときは自分へ（Showdown、Gen5 以外）。
+/// target 2 / 14 のひんしの味方へは振り替えない。
+///
+/// 終端はシングルの turn_limit 終端と同じ式。片方の 4 体が全員ひんしなら ±1。
+/// そうでなければ `(my_ratio - opp_ratio) / 2` を [-1, 1] に収める。分母は
+/// `pokemon.hp`。この経路は 1 ターンでその終端を返す。`eval_turn` の終端関数は
+/// ここへ HP 比を渡す。`double_rollout` は同じ解決のあと、その状態から
+/// ロールアウトした値を渡す。終端関数は HP を書き換えない。
+///
+/// まもる・てだすけ・ワイドガード・ファストガード・こらえる・サイドチェンジは
+/// `double_guard.mbt`。優先度は技の `priority` を `effective_priority` に通す。
+/// 名前では上書きしない。1 ターン評価の直前の連続使用は
+/// `scripted_value_and_hp_stall` の `opening_stall`（自陣左、自陣右、相手左、
+/// 相手右）と `opening_switch`（サイドチェンジ専用のカウンタ）。空なら全員 0。
+///
+/// このゆびとまれ・いかりのこなといかくは `double_entry.mbt`。優先度は技の
+/// `priority` を `effective_priority` に通す。ランクはスロットの 5 段階。
+/// ダメージの攻撃側段階は、その技が参照する能力だけを渡す。
+/// サイドチェンジのあと、このゆびとまれの引きつけ先は使った体を追う。
+///
+/// 状態異常（やけど・どく・もうどく・まひ・ねむり・こおり）は `double_status.mbt`。
+/// 付与・無効・行動不能・ターン終了ダメージはシングルの関数を使う。
+/// ダメージ技の追加効果で入る状態異常は、確率 1 と変化技は常に枝を分ける。
+/// 確率が 1 未満の追加効果は、呼び出し側が `branch_secondary` を渡したときだけ
+/// 枝を分ける。範囲の対象ごとに独立。
+///
+/// 割合反動・自滅・吸収・自分への変化回復は `double_self.mbt`。
+/// ひらいしんの引きつけと無効・特攻 +1 は `double_entry.mbt`。
+/// 設置の設置・積層・登場時の発動は `double_hazard.mbt`。
+/// ひるみと能力ランク変化は `double_effect.mbt`。
+/// こんらん・メロメロ・あくびは `double_volatile.mbt`。
+/// 天候とフィールドは `double_board.mbt`。起点が先発にも控えにも無い入力は
+/// `board_live = 0` で、ダメージ・素早さ・状態・ターン終了の追加判定に入らない。
+/// 入れないもの: ばけのかわ、
+/// 命中・回避ランク、確率つきの能力変化（DB に chance が無い）、
+/// てんのめぐみ（tokusei に無い）、接触特性、よびみず（シャリタツの特性。引きつけは未接続）、
+/// 最大 HP 反動、
+/// わるあがきの反動、やどりぎのタネ、いたみわけ、ねがいごと。
+/// キングシールドの攻撃低下、トーチカのどく、ゴーストダイブの溜めは入れない。
+/// L2 ディスクには書かない。
+
+///|
+priv struct DoubleActor {
+  is_me : Bool
+  squad : Int
+  slot : @doubles.DoubleSlot
+  move_idx : Int
+  target_code : Int
+  chosen : @doubles.DoubleSlot?
+  priority : Int
+  speed : Int
+}
+
+///|
+priv struct DoubleFieldHp {
+  pos : Array[Int]
+  my_hp : Array[Int]
+  opp_hp : Array[Int]
+  my_status : Array[Int]
+  opp_status : Array[Int]
+  stall : Array[Int]
+  shield : Array[Int]
+  wide : Array[Int]
+  fast : Array[Int]
+  hand : Array[Int]
+  broken : Array[Int]
+  endure : Array[Int]
+  sw_stall : Array[Int]
+  sw_held : Array[Int]
+  ranks : Array[Int]
+  entered : Array[Int]
+  follow : Array[Int]
+  rage : Array[Int]
+  follow_at : Array[Int]
+  rage_at : Array[Int]
+  draw_clock : Array[Int]
+  my_mega : Array[Int]
+  opp_mega : Array[Int]
+  hazards : Array[Int]
+  hazard_in : Array[Int]
+  hazard_live : Int
+  mut flinched : Int
+  effect_live : Int
+  mut fresh : Int
+  fresh_live : Int
+  vol_live : Int
+  mut confusion : Int
+  mut attract : Int
+  mut used_item : Int
+  board_live : Int
+  mut weather : @model.Weather
+  mut weather_turns : Int
+  mut field : @model.Field
+  mut field_turns : Int
+}
+
+///|
+///|
+/// ダメージ平均のキャッシュキー。文字列を連結せず、既存の文字列参照と
+/// 数値だけを持つ。`double_move_mean` が読む項目に揃える。
+priv struct DoubleMeanKey {
+  atk_name : String
+  atk_t1 : String
+  atk_t2 : String
+  atk_hp : Int
+  atk_atk : Int
+  atk_def : Int
+  atk_spa : Int
+  atk_spd : Int
+  atk_spe : Int
+  atk_weight : Double
+  atk_ability : String
+  atk_item : String
+  atk_tera : String
+  atk_sys : Int
+  atk_nature : String
+  atk_s0 : Int
+  atk_s1 : Int
+  atk_s2 : Int
+  atk_s3 : Int
+  atk_s4 : Int
+  atk_s5 : Int
+  def_name : String
+  def_t1 : String
+  def_t2 : String
+  def_hp : Int
+  def_atk : Int
+  def_def : Int
+  def_spa : Int
+  def_spd : Int
+  def_spe : Int
+  def_weight : Double
+  def_ability : String
+  def_item : String
+  def_tera : String
+  def_sys : Int
+  def_nature : String
+  def_s0 : Int
+  def_s1 : Int
+  def_s2 : Int
+  def_s3 : Int
+  def_s4 : Int
+  def_s5 : Int
+  mv_name : String
+  mv_type : String
+  mv_cat : Int
+  mv_power : Int
+  mv_acc : Int
+  mv_pri : Int
+  atk_stage : Int
+  atk_burn : Int
+} derive(Eq, Hash)
+
+///|
+priv struct DoubleCachedHit {
+  dmg : Int
+  status_p : Double
+  flinch_p : Double
+  confusion_p : Double
+}
+
+///|
+priv struct DoubleEvalCache {
+  dmg : @hashmap.HashMap[DoubleMeanKey, DoubleCachedHit]
+  cell : @hashmap.HashMap[String, Double]
+  board : @hashmap.HashMap[DoubleBoardKey, DoubleCachedHit]
+}
+
+///|
+priv enum DoubleStrike {
+  All(Array[@doubles.DoubleSlot])
+  OneOf(Array[@doubles.DoubleSlot])
+  Miss
+}
+
+///|
+fn new_double_eval() -> DoubleEvalCache {
+  {
+    dmg: @hashmap.HashMap([]),
+    cell: @hashmap.HashMap([]),
+    board: @hashmap.HashMap([]),
+  }
+}
+
+///|
+fn copy_hp_row(xs : Array[Int]) -> Array[Int] {
+  let out = Array::make(xs.length(), 0)
+  for i in 0..<xs.length() {
+    out[i] = xs[i]
+  }
+  out
+}
+
+///|
+fn copy_field(s : DoubleFieldHp) -> DoubleFieldHp {
+  {
+    pos: copy_hp_row(s.pos),
+    my_hp: copy_hp_row(s.my_hp),
+    opp_hp: copy_hp_row(s.opp_hp),
+    my_status: copy_hp_row(s.my_status),
+    opp_status: copy_hp_row(s.opp_status),
+    stall: copy_hp_row(s.stall),
+    shield: copy_hp_row(s.shield),
+    wide: copy_hp_row(s.wide),
+    fast: copy_hp_row(s.fast),
+    hand: copy_hp_row(s.hand),
+    broken: copy_hp_row(s.broken),
+    endure: copy_hp_row(s.endure),
+    sw_stall: copy_hp_row(s.sw_stall),
+    sw_held: copy_hp_row(s.sw_held),
+    ranks: copy_hp_row(s.ranks),
+    entered: copy_hp_row(s.entered),
+    follow: copy_hp_row(s.follow),
+    rage: copy_hp_row(s.rage),
+    follow_at: copy_hp_row(s.follow_at),
+    rage_at: copy_hp_row(s.rage_at),
+    draw_clock: copy_hp_row(s.draw_clock),
+    my_mega: copy_hp_row(s.my_mega),
+    opp_mega: copy_hp_row(s.opp_mega),
+    hazards: copy_hp_row(s.hazards),
+    hazard_in: copy_hp_row(s.hazard_in),
+    hazard_live: s.hazard_live,
+    flinched: s.flinched,
+    effect_live: s.effect_live,
+    fresh: s.fresh,
+    fresh_live: s.fresh_live,
+    vol_live: s.vol_live,
+    confusion: s.confusion,
+    attract: s.attract,
+    used_item: s.used_item,
+    board_live: s.board_live,
+    weather: s.weather,
+    weather_turns: s.weather_turns,
+    field: s.field,
+    field_turns: s.field_turns,
+  }
+}
+
+///|
+fn slot_index(slot : @doubles.DoubleSlot) -> Int {
+  match slot {
+    @doubles.MyLeft => 0
+    @doubles.MyRight => 1
+    @doubles.FoeLeft => 2
+    @doubles.FoeRight => 3
+  }
+}
+
+///|
+fn slot_is_mine(slot : @doubles.DoubleSlot) -> Bool {
+  match slot {
+    @doubles.MyLeft => true
+    @doubles.MyRight => true
+    @doubles.FoeLeft => false
+    @doubles.FoeRight => false
+  }
+}
+
+///|
+/// 宣言時のスロットではなく、今その体がいるスロット。
+/// サイドチェンジは `pos` と体に付く状態を入れ替え、`DoubleActor.slot` は
+/// 固定なので、解決中はこちらを見る。選んだ対象スロット（`chosen`）は動かさない。
+fn live_slot(state : DoubleFieldHp, actor : DoubleActor) -> @doubles.DoubleSlot {
+  let base = if actor.is_me { 0 } else { 2 }
+  if base < state.pos.length() && state.pos[base] == actor.squad {
+    slot_of_index(base)
+  } else if base + 1 < state.pos.length() && state.pos[base + 1] == actor.squad {
+    slot_of_index(base + 1)
+  } else {
+    actor.slot
+  }
+}
+
+///|
+fn flip_slot(slot : @doubles.DoubleSlot) -> @doubles.DoubleSlot {
+  match slot {
+    @doubles.MyLeft => @doubles.FoeLeft
+    @doubles.MyRight => @doubles.FoeRight
+    @doubles.FoeLeft => @doubles.MyLeft
+    @doubles.FoeRight => @doubles.MyRight
+  }
+}
+
+///|
+fn foe_slots(actor : @doubles.DoubleSlot) -> Array[@doubles.DoubleSlot] {
+  if slot_is_mine(actor) {
+    [@doubles.FoeLeft, @doubles.FoeRight]
+  } else {
+    [@doubles.MyLeft, @doubles.MyRight]
+  }
+}
+
+///|
+fn hp_at(s : DoubleFieldHp, slot : @doubles.DoubleSlot) -> Int {
+  let squad = s.pos[slot_index(slot)]
+  if slot_is_mine(slot) {
+    s.my_hp[squad]
+  } else {
+    s.opp_hp[squad]
+  }
+}
+
+///|
+fn set_hp(s : DoubleFieldHp, slot : @doubles.DoubleSlot, hp : Int) -> Unit {
+  let squad = s.pos[slot_index(slot)]
+  let next = if hp > 0 { hp } else { 0 }
+  if slot_is_mine(slot) {
+    s.my_hp[squad] = next
+  } else {
+    s.opp_hp[squad] = next
+  }
+  if next <= 0 {
+    clear_draw_slot(s, slot)
+  }
+}
+
+///|
+fn occupant_at(s : DoubleFieldHp, slot : @doubles.DoubleSlot) -> @doubles.DoubleOccupant {
+  if hp_at(s, slot) > 0 {
+    @doubles.Alive
+  } else {
+    @doubles.Fainted
+  }
+}
+
+///|
+fn field_of(s : DoubleFieldHp) -> @doubles.DoubleField {
+  {
+    my_left: occupant_at(s, @doubles.MyLeft),
+    my_right: occupant_at(s, @doubles.MyRight),
+    foe_left: occupant_at(s, @doubles.FoeLeft),
+    foe_right: occupant_at(s, @doubles.FoeRight),
+  }
+}
+
+///|
+fn any_hp(hps : Array[Int]) -> Bool {
+  for hp in hps {
+    if hp > 0 {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn side_ratio(hps : Array[Int], squad : Array[Combatant]) -> Double {
+  let n = hps.length()
+  if n == 0 {
+    return 0.0
+  }
+  let mut total = 0.0
+  for i in 0..<n {
+    let max_hp = squad[i].pokemon.hp
+    if max_hp > 0 {
+      let cur = if hps[i] > 0 { hps[i] } else { 0 }
+      total = total + cur.to_double() / max_hp.to_double()
+    }
+  }
+  total / n.to_double()
+}
+
+///|
+/// シングル `terminal_value` の turn_limit 終端と同じ式。
+fn double_terminal(
+  s : DoubleFieldHp,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+) -> Double {
+  if !any_hp(s.my_hp) {
+    return -1.0
+  }
+  if !any_hp(s.opp_hp) {
+    return 1.0
+  }
+  let delta = (side_ratio(s.my_hp, my) - side_ratio(s.opp_hp, opp)) / 2.0
+  if delta > 1.0 {
+    1.0
+  } else if delta < -1.0 {
+    -1.0
+  } else {
+    delta
+  }
+}
+
+///|
+fn mon_cache_key(c : Combatant, targets : Array[Int]) -> String {
+  let sys = match c.stat_system {
+    @model.Champions => "C"
+    @model.Standard => "S"
+  }
+  let nature = match c.nature {
+    Some(n) => n.name_ja
+    None => ""
+  }
+  let mut stats = ""
+  match c.actual_stats {
+    Some(arr) =>
+      for i in 0..<arr.length() {
+        stats = stats + arr[i].to_string() + "."
+      }
+    None => ()
+  }
+  let mut s = c.pokemon.name_ja +
+    "," +
+    c.pokemon.type1 +
+    "," +
+    c.pokemon.type2 +
+    "," +
+    c.pokemon.hp.to_string() +
+    "," +
+    c.pokemon.atk.to_string() +
+    "," +
+    c.pokemon.def_.to_string() +
+    "," +
+    c.pokemon.spa.to_string() +
+    "," +
+    c.pokemon.spd.to_string() +
+    "," +
+    c.pokemon.spe.to_string() +
+    "," +
+    c.ability +
+    "," +
+    c.item +
+    "," +
+    c.tera_type +
+    "," +
+    sys +
+    "," +
+    nature +
+    "," +
+    stats
+  let n = c.moves.length()
+  for i in 0..<n {
+    let m = c.moves[i]
+    let t = if i < targets.length() { targets[i] } else { -1 }
+    let cat = match m.category {
+      @model.Physical => "p"
+      @model.Special => "s"
+      @model.Status => "z"
+    }
+    s = s +
+      "|" +
+      m.name +
+      ":" +
+      cat +
+      ":" +
+      m.type_ +
+      ":" +
+      m.power.to_string() +
+      ":" +
+      m.accuracy.to_string() +
+      ":" +
+      m.priority.to_string() +
+      ":" +
+      t.to_string()
+  }
+  match c.mega_form {
+    None => ()
+    Some(m) =>
+      s = s +
+        "|mega:" +
+        m.name_ja +
+        ":" +
+        m.type1 +
+        ":" +
+        m.type2 +
+        ":" +
+        m.ability +
+        ":" +
+        m.atk.to_string() +
+        ":" +
+        m.def_.to_string() +
+        ":" +
+        m.spa.to_string() +
+        ":" +
+        m.spd.to_string() +
+        ":" +
+        m.spe.to_string()
+  }
+  s
+}
+
+///|
+fn stat_at(c : Combatant, i : Int) -> Int {
+  match c.actual_stats {
+    Some(arr) => if i < arr.length() { arr[i] } else { -1 }
+    None => -1
+  }
+}
+
+///|
+fn sys_id(c : Combatant) -> Int {
+  match c.stat_system {
+    @model.Champions => 1
+    @model.Standard => 0
+  }
+}
+
+///|
+fn nature_id(c : Combatant) -> String {
+  match c.nature {
+    Some(n) => n.name_ja
+    None => ""
+  }
+}
+
+///|
+fn cat_id(mv : @model.Move) -> Int {
+  match mv.category {
+    @model.Physical => 0
+    @model.Special => 1
+    @model.Status => 2
+  }
+}
+
+///|
+fn mean_cache_key(
+  atk : Combatant,
+  def : Combatant,
+  mv : @model.Move,
+  stage : Int,
+  atk_burn : Int,
+) -> DoubleMeanKey {
+  let ap = atk.pokemon
+  let dp = def.pokemon
+  {
+    atk_name: ap.name_ja,
+    atk_t1: ap.type1,
+    atk_t2: ap.type2,
+    atk_hp: ap.hp,
+    atk_atk: ap.atk,
+    atk_def: ap.def_,
+    atk_spa: ap.spa,
+    atk_spd: ap.spd,
+    atk_spe: ap.spe,
+    atk_weight: ap.weight,
+    atk_ability: atk.ability,
+    atk_item: atk.item,
+    atk_tera: atk.tera_type,
+    atk_sys: sys_id(atk),
+    atk_nature: nature_id(atk),
+    atk_s0: stat_at(atk, 0),
+    atk_s1: stat_at(atk, 1),
+    atk_s2: stat_at(atk, 2),
+    atk_s3: stat_at(atk, 3),
+    atk_s4: stat_at(atk, 4),
+    atk_s5: stat_at(atk, 5),
+    def_name: dp.name_ja,
+    def_t1: dp.type1,
+    def_t2: dp.type2,
+    def_hp: dp.hp,
+    def_atk: dp.atk,
+    def_def: dp.def_,
+    def_spa: dp.spa,
+    def_spd: dp.spd,
+    def_spe: dp.spe,
+    def_weight: dp.weight,
+    def_ability: def.ability,
+    def_item: def.item,
+    def_tera: def.tera_type,
+    def_sys: sys_id(def),
+    def_nature: nature_id(def),
+    def_s0: stat_at(def, 0),
+    def_s1: stat_at(def, 1),
+    def_s2: stat_at(def, 2),
+    def_s3: stat_at(def, 3),
+    def_s4: stat_at(def, 4),
+    def_s5: stat_at(def, 5),
+    mv_name: mv.name,
+    mv_type: mv.type_,
+    mv_cat: cat_id(mv),
+    mv_power: mv.power,
+    mv_acc: mv.accuracy,
+    mv_pri: mv.priority,
+    atk_stage: stage,
+    atk_burn,
+  }
+}
+
+///|
+/// ダブルの整数期待ダメージと、追加効果の状態異常が入る確率。
+/// `is_double: true` 以外はシングルの `build_input_with_ranks` と同じ入力。
+/// やけどは平均のあと `apply_burn_to_mean` で物理だけ半分にする。
+/// 変化技のダメージは 0。追加効果の確率はヒット数 variant を 1 つに潰す。
+fn double_hit_parts(
+  atk : Combatant,
+  def : Combatant,
+  mv : @model.Move,
+  stage : Int,
+  atk_burn : Bool,
+  weather? : @model.Weather = @model.Weather::None,
+  field? : @model.Field = @model.Field::None,
+) -> DoubleCachedHit {
+  if mv.category == @model.Status || mv.power <= 0 {
+    return { dmg: 0, status_p: 0.0, flinch_p: 0.0, confusion_p: 0.0 }
+  }
+  let input = {
+    ..build_input_with_ranks(atk, def, mv, stage, 0, weather~, field~),
+    is_double: true,
+  }
+  let r = @damage.calc_damage(input)
+  if r.is_immune {
+    return { dmg: 0, status_p: 0.0, flinch_p: 0.0, confusion_p: 0.0 }
+  }
+  let mean = weighted_mean_floor(outcomes_from_calc_result(r, mv.category, false))
+  let chance = match mv.status_effect {
+    Some((_, c)) => c
+    None => 0
+  }
+  let flinch_p = if mv.flinch_chance <= 0 {
+    0.0
+  } else {
+    marginal_status_p(r, mv.flinch_chance)
+  }
+  let confusion_p = if mv.confusion_chance <= 0 {
+    0.0
+  } else {
+    marginal_status_p(r, mv.confusion_chance)
+  }
+  {
+    dmg: apply_burn_to_mean(mean, mv.category, atk_burn),
+    status_p: marginal_status_p(r, chance),
+    flinch_p,
+    confusion_p,
+  }
+}
+
+///|
+fn double_move_mean(
+  atk : Combatant,
+  def : Combatant,
+  mv : @model.Move,
+  stage? : Int = 0,
+  atk_burn? : Bool = false,
+) -> Int {
+  double_hit_parts(atk, def, mv, stage, atk_burn).dmg
+}
+
+///|
+fn burn_bit(atk_burn : Bool) -> Int {
+  if atk_burn { 1 } else { 0 }
+}
+
+///|
+fn cached_hit(
+  cache : DoubleEvalCache,
+  atk : Combatant,
+  def : Combatant,
+  mv : @model.Move,
+  stage : Int,
+  atk_burn : Bool,
+) -> DoubleCachedHit {
+  let key = mean_cache_key(atk, def, mv, stage, burn_bit(atk_burn))
+  match cache.dmg.get(key) {
+    Some(v) => v
+    None => {
+      let v = double_hit_parts(atk, def, mv, stage, atk_burn)
+      cache.dmg[key] = v
+      v
+    }
+  }
+}
+
+///|
+fn cached_move_mean(
+  cache : DoubleEvalCache,
+  atk : Combatant,
+  def : Combatant,
+  mv : @model.Move,
+  stage? : Int = 0,
+  atk_burn? : Bool = false,
+) -> Int {
+  cached_hit(cache, atk, def, mv, stage, atk_burn).dmg
+}
+
+///|
+fn cached_secondary_p(
+  cache : DoubleEvalCache,
+  atk : Combatant,
+  def : Combatant,
+  mv : @model.Move,
+  stage? : Int = 0,
+  atk_burn? : Bool = false,
+) -> Double {
+  cached_hit(cache, atk, def, mv, stage, atk_burn).status_p
+}
+
+///|
+/// `board_live = 0` のときは既存キャッシュだけを見る。
+fn parts_for(
+  cache : DoubleEvalCache,
+  state : DoubleFieldHp,
+  atk : Combatant,
+  def : Combatant,
+  mv : @model.Move,
+  stage : Int,
+  atk_burn : Bool,
+) -> DoubleCachedHit {
+  if state.board_live == 0 {
+    cached_hit(cache, atk, def, mv, stage, atk_burn)
+  } else {
+    board_cached_hit(
+      cache, atk, def, mv, stage, atk_burn, state.weather, state.field,
+    )
+  }
+}
+
+///|
+fn squad_mon(
+  is_me : Bool,
+  squad : Int,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+) -> Combatant {
+  if is_me {
+    my[squad]
+  } else {
+    opp[squad]
+  }
+}
+
+///|
+fn double_actor_speed_at(c : Combatant, spe_rank : Int) -> Int {
+  let staged = effective_speed(c.pokemon.spe, spe_rank)
+  speed_after_choice_scarf(staged, c.item, false)
+}
+
+///|
+fn double_actor_priority(c : Combatant, mv : @model.Move) -> Int {
+  effective_priority(c.ability, mv, c.pokemon.hp, c.pokemon.hp)
+}
+
+///|
+fn living_slots(
+  s : DoubleFieldHp,
+  slots : Array[@doubles.DoubleSlot],
+) -> Array[@doubles.DoubleSlot] {
+  let out : Array[@doubles.DoubleSlot] = []
+  for slot in slots {
+    if hp_at(s, slot) > 0 {
+      out.push(slot)
+    }
+  }
+  out
+}
+
+///|
+/// target 0 / 1 のひんし振り替え。根拠はファイル先頭。
+fn redirect_fainted(
+  s : DoubleFieldHp,
+  actor : @doubles.DoubleSlot,
+  target_code : Int,
+) -> Array[@doubles.DoubleSlot] {
+  if target_code == 0 {
+    let living = living_slots(s, foe_slots(actor))
+    if living.length() == 1 {
+      [living[0]]
+    } else {
+      []
+    }
+  } else if target_code == 1 {
+    if hp_at(s, actor) > 0 {
+      [actor]
+    } else {
+      []
+    }
+  } else {
+    []
+  }
+}
+
+///|
+fn strike_plan(
+  s : DoubleFieldHp,
+  actor : DoubleActor,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+) -> DoubleStrike {
+  let mon = squad_mon(actor.is_me, actor.squad, my, opp)
+  if actor.move_idx < 0 || actor.move_idx >= mon.moves.length() {
+    return Miss
+  }
+  let mv = mon.moves[actor.move_idx]
+  let origin = live_slot(s, actor)
+  let resolved = @doubles.double_slots_hit(
+    0,
+    actor.target_code,
+    origin,
+    actor.chosen,
+    field_of(s),
+    s.board_live != 0 && s.field == @model.Field::Psychic,
+    name=mv.name,
+  )
+  match resolved {
+    @doubles.Struck(slots) => All(slots)
+    @doubles.RandomOne(cands) => OneOf(cands)
+    @doubles.Battlefield(_) => Miss
+    @doubles.NoStrike => {
+      let slots = redirect_fainted(s, origin, actor.target_code)
+      if slots.length() == 0 {
+        Miss
+      } else {
+        All(slots)
+      }
+    }
+  }
+}
+
+///|
+fn defender_of(
+  s : DoubleFieldHp,
+  slot : @doubles.DoubleSlot,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+) -> Combatant {
+  let squad = s.pos[slot_index(slot)]
+  battle_mon(s, slot_is_mine(slot), squad, my, opp)
+}
+
+///|
+fn apply_hit(
+  cache : DoubleEvalCache,
+  s : DoubleFieldHp,
+  actor : DoubleActor,
+  target : @doubles.DoubleSlot,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+) -> Unit {
+  if hp_at(s, target) <= 0 {
+    return
+  }
+  let atk = battle_mon(s, actor.is_me, actor.squad, my, opp)
+  if actor.move_idx < 0 || actor.move_idx >= atk.moves.length() {
+    return
+  }
+  let mv = atk.moves[actor.move_idx]
+  let origin = live_slot(s, actor)
+  let boosted = if hand_boosted(s, origin) {
+    helping_hand_move(mv)
+  } else {
+    mv
+  }
+  let def = defender_for_electric_break(
+    atk, defender_of(s, target, my, opp), boosted,
+  )
+  let stage = stage_for_move(boosted, read_ranks(s, slot_index(origin)))
+  let burned = is_burned(status_at(s, origin))
+  match double_guard_hit(s, actor, target, mv, atk.ability) {
+    GuardThrough => {
+      let dmg = parts_for(cache, s, atk, def, boosted, stage, burned).dmg
+      inflict(s, target, dmg)
+    }
+    GuardQuarter => {
+      let dmg = @damage.round5(
+        parts_for(cache, s, atk, def, boosted, stage, burned).dmg,
+        1024,
+      )
+      inflict(s, target, dmg)
+    }
+    GuardBlock(kind) => apply_spiky_chip(s, actor, atk, mv, kind)
+  }
+}
+
+///|
+/// こらえるが立っていて、このダメージでひんしになるなら HP 1 で止める。
+fn inflict(s : DoubleFieldHp, target : @doubles.DoubleSlot, dmg : Int) -> Unit {
+  let hp = hp_at(s, target)
+  if hp <= 0 {
+    return
+  }
+  if dmg > 0 && dmg >= hp && endure_up(s, target) {
+    set_hp(s, target, 1)
+  } else {
+    set_hp(s, target, hp - dmg)
+  }
+}
+
+///|
+fn hit_probability(accuracy : Int) -> Double {
+  if accuracy <= 0 {
+    0.0
+  } else if accuracy >= 100 {
+    1.0
+  } else {
+    accuracy.to_double() / 100.0
+  }
+}
+
+///|
+fn turn_after(
+  cache : DoubleEvalCache,
+  state : DoubleFieldHp,
+  actors : Array[DoubleActor],
+  actor_idx : Int,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  finish : (DoubleFieldHp) -> Double,
+  branch_secondary : Bool,
+) -> Double {
+  eval_turn(
+    cache, state, actors, actor_idx, [], 0, false, my, opp, finish,
+    branch_secondary=branch_secondary,
+  )
+}
+
+///|
+/// 命中した 1 対象。ダメージ、吸収、解凍、状態異常の順。
+/// 確率 1 は元の状態を書き換える。1 未満は成功側だけコピーする。
+/// `dealt` はその技でこれまでに減った HP の合計。`landed` は守られずに
+/// 解決した対象が既にあるか。
+fn land_and_continue(
+  cache : DoubleEvalCache,
+  state : DoubleFieldHp,
+  actors : Array[DoubleActor],
+  actor_idx : Int,
+  pending : Array[@doubles.DoubleSlot],
+  hit_idx : Int,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  finish : (DoubleFieldHp) -> Double,
+  branch_secondary : Bool,
+  dealt : Int,
+  landed : Bool,
+) -> Double {
+  let actor = actors[actor_idx]
+  let target = pending[hit_idx]
+  let next = fn(s : DoubleFieldHp, d : Int, hit : Bool) -> Double {
+    eval_turn(
+      cache, s, actors, actor_idx, pending, hit_idx + 1, true, my, opp, finish,
+      branch_secondary=branch_secondary,
+      dealt=d,
+      landed=hit,
+    )
+  }
+  if hp_at(state, target) <= 0 {
+    return next(state, dealt, landed)
+  }
+  let atk = battle_mon(state, actor.is_me, actor.squad, my, opp)
+  if actor.move_idx < 0 || actor.move_idx >= atk.moves.length() {
+    return next(state, dealt, landed)
+  }
+  let mv = atk.moves[actor.move_idx]
+  if board_blocks_priority(state, actor, target, my, opp) {
+    return next(state, dealt, landed)
+  }
+  let before = hp_at(state, target)
+  apply_hit(cache, state, actor, target, my, opp)
+  match double_guard_hit(state, actor, target, mv, atk.ability) {
+    GuardBlock(_) => return next(state, dealt, landed)
+    _ => ()
+  }
+  if rod_nullifies(state, actor, target, my, opp) {
+    raise_rod_spa(state, target)
+    return next(state, dealt, landed)
+  }
+  on_hazard_connect(state, actor, target, mv, my, opp)
+  let after = hp_at(state, target)
+  let lost = if before > after { before - after } else { 0 }
+  let dealt2 = dealt + lost
+  let def = defender_of(state, target, my, opp)
+  apply_double_drain(state, actor, mv, lost, def.ability, my, opp)
+  if after > 0 {
+    thaw_hit_target(state, target, mv)
+  }
+  if after <= 0 {
+    return next(state, dealt2, true)
+  }
+  if state.effect_live != 0 {
+    return land_with_effects(
+      cache, state, actors, actor_idx, pending, hit_idx, my, opp, finish,
+      branch_secondary, dealt2, true, target, mv, atk, def, lost,
+    )
+  }
+  let origin = live_slot(state, actor)
+  let boosted = if hand_boosted(state, origin) {
+    helping_hand_move(mv)
+  } else {
+    mv
+  }
+  let stage = stage_for_move(boosted, read_ranks(state, slot_index(origin)))
+  let burned = is_burned(status_at(state, origin))
+  let secondary_p = if mv.power > 0 {
+    parts_for(cache, state, atk, def, boosted, stage, burned).status_p
+  } else {
+    1.0
+  }
+  let self_hit = slot_index(origin) == slot_index(target)
+  let p = double_status_probability(
+    atk,
+    mv,
+    def,
+    ally_mon(state, target, my, opp),
+    self_hit,
+    status_at(state, target),
+    lost,
+    secondary_p,
+    weather=state.weather,
+    field=state.field,
+  )
+  let finish_hit = fn(s : DoubleFieldHp) -> Double {
+    if s.vol_live == 0 {
+      next(s, dealt2, true)
+    } else {
+      branch_double_volatiles(
+        s, actors, actor_idx, target, mv, atk, def, lost, my, opp,
+        branch_secondary, cache, fn(t) { next(t, dealt2, true) },
+      )
+    }
+  }
+  if p <= 0.0 {
+    return finish_hit(state)
+  }
+  let kind = match mv.status_effect {
+    None => return finish_hit(state)
+    Some((k, _)) => k
+  }
+  if p >= 1.0 {
+    set_status(state, target, @model.inflict_status(kind))
+    return finish_hit(state)
+  }
+  if mv.power > 0 && !branch_secondary {
+    return finish_hit(state)
+  }
+  let yes = copy_field(state)
+  set_status(yes, target, @model.inflict_status(kind))
+  p * finish_hit(yes) + (1.0 - p) * finish_hit(state)
+}
+
+///|
+fn resolve_one_hit(
+  cache : DoubleEvalCache,
+  state : DoubleFieldHp,
+  actors : Array[DoubleActor],
+  actor_idx : Int,
+  pending : Array[@doubles.DoubleSlot],
+  hit_idx : Int,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  finish : (DoubleFieldHp) -> Double,
+  branch_secondary : Bool,
+  dealt : Int,
+  landed : Bool,
+) -> Double {
+  if hit_idx >= pending.length() {
+    finish_double_self(state, actors[actor_idx], dealt, landed, my, opp)
+    return turn_after(
+      cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+    )
+  }
+  let actor = actors[actor_idx]
+  let mon = squad_mon(actor.is_me, actor.squad, my, opp)
+  let acc = if actor.move_idx >= 0 && actor.move_idx < mon.moves.length() {
+    mon.moves[actor.move_idx].accuracy
+  } else {
+    100
+  }
+  let target = pending[hit_idx]
+  let p = if rod_nullifies(state, actor, target, my, opp) {
+    1.0
+  } else {
+    hit_probability(acc)
+  }
+  if p <= 0.0 {
+    return eval_turn(
+      cache, state, actors, actor_idx, pending, hit_idx + 1, true, my, opp, finish,
+      branch_secondary=branch_secondary,
+      dealt=dealt,
+      landed=landed,
+    )
+  }
+  if p >= 1.0 {
+    return land_and_continue(
+      cache, state, actors, actor_idx, pending, hit_idx, my, opp, finish,
+      branch_secondary, dealt, landed,
+    )
+  }
+  let hit_state = copy_field(state)
+  let v_hit = land_and_continue(
+    cache, hit_state, actors, actor_idx, pending, hit_idx, my, opp, finish,
+    branch_secondary, dealt, landed,
+  )
+  let v_miss = eval_turn(
+    cache, state, actors, actor_idx, pending, hit_idx + 1, true, my, opp, finish,
+    branch_secondary=branch_secondary,
+    dealt=dealt,
+    landed=landed,
+  )
+  p * v_hit + (1.0 - p) * v_miss
+}
+
+///|
+fn eval_actor_move(
+  cache : DoubleEvalCache,
+  state : DoubleFieldHp,
+  actors : Array[DoubleActor],
+  actor_idx : Int,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  finish : (DoubleFieldHp) -> Double,
+  branch_secondary : Bool,
+) -> Double {
+  let actor = actors[actor_idx]
+  let origin = live_slot(state, actor)
+  if state.effect_live != 0 || state.fresh_live != 0 {
+    match move_of_actor(actor, my, opp) {
+      Some(mv) =>
+        if double_move_fails(state, actors, actor_idx, mv, my, opp) {
+          return turn_after(
+            cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+          )
+        }
+      None => ()
+    }
+  }
+  match move_of_actor(actor, my, opp) {
+    Some(mv) =>
+      if is_helping_hand(mv.name) {
+        if !board_blocks_helping(state, actor, my, opp) {
+          mark_helping_hand(state, actor)
+        }
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      } else if is_wide_guard(mv.name) {
+        mark_wide_guard(state, origin)
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      } else if is_fast_guard(mv.name) {
+        mark_fast_guard(state, origin)
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      } else if is_protect_move(mv.name) {
+        return eval_protect_turn(
+          cache, state, actors, actor_idx, my, opp, finish, mv,
+          branch_secondary=branch_secondary,
+        )
+      } else if is_endure(mv.name) {
+        return eval_endure_turn(
+          cache, state, actors, actor_idx, my, opp, finish,
+          branch_secondary=branch_secondary,
+        )
+      } else if is_ally_switch(mv.name) {
+        return eval_ally_switch_turn(
+          cache, state, actors, actor_idx, my, opp, finish,
+          branch_secondary=branch_secondary,
+        )
+      } else if is_follow_me(mv.name) {
+        mark_follow(state, origin)
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      } else if is_rage_powder(mv.name) {
+        mark_rage(state, origin)
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      } else if state.hazard_live != 0 && is_hazard_setter(mv.name) {
+        return eval_accurate_side(
+          cache, state, actors, actor_idx, my, opp, finish, branch_secondary, mv,
+          fn(s) { commit_hazard_setter(s, actor, mv, my, opp) },
+        )
+      } else if state.hazard_live != 0 && mv.name == "コートチェンジ" {
+        return eval_accurate_side(
+          cache, state, actors, actor_idx, my, opp, finish, branch_secondary, mv,
+          fn(s) { commit_court_change(s) },
+        )
+      } else if state.board_live != 0 && move_sets_board(mv) {
+        return eval_accurate_side(
+          cache, state, actors, actor_idx, my, opp, finish, branch_secondary, mv,
+          fn(s) { commit_board_move(s, mv) },
+        )
+      }
+    None => ()
+  }
+  match move_of_actor(actor, my, opp) {
+    Some(mv) =>
+      if mv.self_ko && damp_blocks(state, my, opp) {
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      }
+    None => ()
+  }
+  match strike_with_draw(state, actor, my, opp) {
+    Miss => {
+      finish_double_self(state, actor, 0, false, my, opp)
+      turn_after(
+        cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+      )
+    }
+    All(slots) =>
+      eval_turn(
+        cache, state, actors, actor_idx, slots, 0, true, my, opp, finish,
+        branch_secondary=branch_secondary,
+      )
+    OneOf(cands) => {
+      let n = cands.length()
+      if n == 0 {
+        finish_double_self(state, actor, 0, false, my, opp)
+        turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      } else {
+        let p = 1.0 / n.to_double()
+        let mut acc = 0.0
+        for c in cands {
+          let branch = copy_field(state)
+          let one : Array[@doubles.DoubleSlot] = [c]
+          acc = acc +
+            p *
+            eval_turn(
+              cache, branch, actors, actor_idx, one, 0, true, my, opp, finish,
+              branch_secondary=branch_secondary,
+            )
+        }
+        acc
+      }
+    }
+  }
+}
+
+///|
+/// 1 ターンの技を優先度と素早さの順に解決し、動き終わった状態を `finish` に渡す。
+/// 命中と対象ランダムと同速と、まひ・ねむり・こおりの行動判定は、状態ではなく
+/// `finish` の値を確率で平均する。行動不能の判定は命中より前で、命中率は
+/// 100 を渡す（範囲技の命中は対象ごとに別）。
+/// `branch_secondary` が偽のとき、確率 1 未満のダメージ追加効果は付けない。
+fn eval_turn(
+  cache : DoubleEvalCache,
+  state : DoubleFieldHp,
+  actors : Array[DoubleActor],
+  actor_idx : Int,
+  pending : Array[@doubles.DoubleSlot],
+  hit_idx : Int,
+  in_hits : Bool,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  finish : (DoubleFieldHp) -> Double,
+  branch_secondary? : Bool = true,
+  dealt? : Int = 0,
+  landed? : Bool = false,
+) -> Double {
+  if !in_hits && actor_idx == 0 && state.effect_live != 0 {
+    state.flinched = 0
+  }
+  if in_hits {
+    return resolve_one_hit(
+      cache, state, actors, actor_idx, pending, hit_idx, my, opp, finish,
+      branch_secondary, dealt, landed,
+    )
+  }
+  if actor_idx >= actors.length() {
+    if state.fresh_live != 0 {
+      consume_turn_fresh(state, actors)
+    }
+    settle_double_guard(state)
+    apply_double_eot(state, my, opp)
+    return finish(state)
+  }
+  let actor = actors[actor_idx]
+  let origin = live_slot(state, actor)
+  if hp_at(state, origin) <= 0 {
+    return turn_after(
+      cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+    )
+  }
+  if state.effect_live != 0 && flag_at(state.flinched, slot_index(origin)) == 1 {
+    return stop_for_flinch(
+      cache, state, actors, actor_idx, my, opp, finish, branch_secondary,
+    )
+  }
+  if state.vol_live != 0 && volatile_pending(state, origin) {
+    return eval_while_volatile(
+      cache, state, actors, actor_idx, my, opp, finish, branch_secondary,
+    )
+  }
+  let mon = battle_mon(state, actor.is_me, actor.squad, my, opp)
+  let thaws = match move_of_actor(actor, my, opp) {
+    Some(mv) => mc_move_thaws_user(mon, mv)
+    None => false
+  }
+  let outs = per_side_attempt(
+    status_at(state, origin),
+    false,
+    UseMove(0),
+    100,
+    thaws_user=thaws,
+  )
+  if outs.length() <= 1 {
+    let acts = if outs.length() == 0 {
+      true
+    } else {
+      set_status(state, origin, outs[0].post_status)
+      outs[0].acts
+    }
+    if !acts {
+      return turn_after(
+        cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+      )
+    }
+    return eval_actor_move(
+      cache, state, actors, actor_idx, my, opp, finish, branch_secondary,
+    )
+  }
+  let mut acc = 0.0
+  for o in outs {
+    let branch = copy_field(state)
+    set_status(branch, origin, o.post_status)
+    if o.acts {
+      acc = acc +
+        o.prob *
+        eval_actor_move(
+          cache, branch, actors, actor_idx, my, opp, finish, branch_secondary,
+        )
+    } else {
+      acc = acc +
+        o.prob *
+        turn_after(
+          cache, branch, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+    }
+  }
+  acc
+}
+
+///|
+fn acts_before(a : DoubleActor, b : DoubleActor) -> Bool {
+  if a.priority != b.priority {
+    a.priority > b.priority
+  } else {
+    a.speed > b.speed
+  }
+}
+
+///|
+fn same_turn_key(a : DoubleActor, b : DoubleActor) -> Bool {
+  a.priority == b.priority && a.speed == b.speed
+}
+
+///|
+fn sort_actors(xs : Array[DoubleActor]) -> Array[DoubleActor] {
+  let mut out : Array[DoubleActor] = []
+  for a in xs {
+    let mut i = 0
+    while i < out.length() && acts_before(out[i], a) {
+      i = i + 1
+    }
+    let next : Array[DoubleActor] = []
+    for j in 0..<i {
+      next.push(out[j])
+    }
+    next.push(a)
+    for j in i..<out.length() {
+      next.push(out[j])
+    }
+    out = next
+  }
+  out
+}
+
+///|
+fn perm_actors(xs : Array[DoubleActor]) -> Array[Array[DoubleActor]] {
+  if xs.length() == 0 {
+    return [[]]
+  }
+  let out : Array[Array[DoubleActor]] = []
+  for i in 0..<xs.length() {
+    let rest : Array[DoubleActor] = []
+    for j in 0..<xs.length() {
+      if j != i {
+        rest.push(xs[j])
+      }
+    }
+    let tails = perm_actors(rest)
+    for tail in tails {
+      let one : Array[DoubleActor] = [xs[i]]
+      for t in tail {
+        one.push(t)
+      }
+      out.push(one)
+    }
+  }
+  out
+}
+
+///|
+fn tie_groups(sorted : Array[DoubleActor]) -> Array[Array[DoubleActor]] {
+  let groups : Array[Array[DoubleActor]] = []
+  let mut i = 0
+  while i < sorted.length() {
+    let mut j = i + 1
+    while j < sorted.length() && same_turn_key(sorted[i], sorted[j]) {
+      j = j + 1
+    }
+    let g : Array[DoubleActor] = []
+    for k in i..<j {
+      g.push(sorted[k])
+    }
+    groups.push(g)
+    i = j
+  }
+  groups
+}
+
+///|
+fn expand_orders(groups : Array[Array[DoubleActor]]) -> Array[Array[DoubleActor]] {
+  let mut acc : Array[Array[DoubleActor]] = [[]]
+  for g in groups {
+    let ps = perm_actors(g)
+    let next : Array[Array[DoubleActor]] = []
+    for prefix in acc {
+      for p in ps {
+        let row : Array[DoubleActor] = []
+        for a in prefix {
+          row.push(a)
+        }
+        for a in p {
+          row.push(a)
+        }
+        next.push(row)
+      }
+    }
+    acc = next
+  }
+  acc
+}
+
+///|
+fn action_orders(actors : Array[DoubleActor]) -> Array[Array[DoubleActor]] {
+  expand_orders(tie_groups(sort_actors(actors)))
+}
+
+///|
+fn push_mover(
+  out : Array[DoubleActor],
+  is_me : Bool,
+  is_left : Bool,
+  action : @doubles.DoubleAction?,
+  squad : Array[Combatant],
+  targets : Array[Array[Int]],
+  state : DoubleFieldHp,
+) -> Unit {
+  let squad_idx = if is_left { 0 } else { 1 }
+  let slot = if is_me {
+    if is_left {
+      @doubles.MyLeft
+    } else {
+      @doubles.MyRight
+    }
+  } else if is_left {
+    @doubles.FoeLeft
+  } else {
+    @doubles.FoeRight
+  }
+  let (move_idx, chosen) = match action {
+    Some(@doubles.Use(i)) | Some(@doubles.Mega(i)) => (i, None)
+    Some(@doubles.UseOn(i, chosen_slot)) | Some(@doubles.MegaOn(i, chosen_slot)) =>
+      (i, Some(chosen_slot))
+    _ => (-1, None)
+  }
+  if move_idx < 0 {
+    return
+  }
+  let mon = effective_combatant(
+    squad[squad_idx], mega_bit(state, is_me, squad_idx) != 0,
+  )
+  if move_idx >= mon.moves.length() {
+    return
+  }
+  let code = if move_idx < targets[squad_idx].length() {
+    targets[squad_idx][move_idx]
+  } else {
+    0
+  }
+  let mv = mon.moves[move_idx]
+  out.push({
+    is_me,
+    squad: squad_idx,
+    slot,
+    move_idx,
+    target_code: code,
+    chosen,
+    priority: double_actor_priority(mon, mv),
+    speed: double_speed_now(state, slot, mon),
+  })
+}
+
+///|
+fn apply_switch(
+  s : DoubleFieldHp,
+  is_me : Bool,
+  is_left : Bool,
+  action : @doubles.DoubleAction?,
+) -> Unit {
+  match action {
+    Some(@doubles.BenchTo(i)) => {
+      let squad = 2 + i
+      let idx = if is_me {
+        if is_left { 0 } else { 1 }
+      } else if is_left {
+        2
+      } else {
+        3
+      }
+      set_slot_squad(s, idx, squad)
+    }
+    _ => ()
+  }
+}
+
+///|
+fn fresh_field(my : Array[Combatant], opp : Array[Combatant]) -> DoubleFieldHp {
+  let my_hp = Array::make(my.length(), 0)
+  let opp_hp = Array::make(opp.length(), 0)
+  for i in 0..<my.length() {
+    my_hp[i] = my[i].pokemon.hp
+  }
+  for i in 0..<opp.length() {
+    opp_hp[i] = opp[i].pokemon.hp
+  }
+  let (effect_live, fresh_live) = roster_effect_flags(my, opp)
+  let s = {
+    pos: [0, 1, 0, 1],
+    my_hp,
+    opp_hp,
+    my_status: guard_zeros(my.length()),
+    opp_status: guard_zeros(opp.length()),
+    stall: guard_zeros(4),
+    shield: guard_zeros(4),
+    wide: guard_zeros(2),
+    fast: guard_zeros(2),
+    hand: guard_zeros(4),
+    broken: guard_zeros(4),
+    endure: guard_zeros(4),
+    sw_stall: guard_zeros(4),
+    sw_held: guard_zeros(4),
+    ranks: guard_zeros(20),
+    entered: guard_zeros(4),
+    follow: Array::make(2, -1),
+    rage: Array::make(2, -1),
+    follow_at: guard_zeros(2),
+    rage_at: guard_zeros(2),
+    draw_clock: guard_zeros(1),
+    my_mega: guard_zeros(my.length()),
+    opp_mega: guard_zeros(opp.length()),
+    hazards: guard_zeros(8),
+    hazard_in: guard_zeros(4),
+    hazard_live: if roster_has_hazard_move(my, opp) { 1 } else { 0 },
+    flinched: 0,
+    effect_live,
+    fresh: if fresh_live != 0 { 15 } else { 0 },
+    fresh_live,
+    vol_live: roster_volatile_live(my, opp),
+    confusion: 0,
+    attract: 0,
+    used_item: 0,
+    board_live: roster_board_live(my, opp),
+    weather: @model.Weather::None,
+    weather_turns: 0,
+    field: @model.Field::None,
+    field_turns: 0,
+  }
+  for i in 0..<4 {
+    s.entered[i] = 1
+  }
+  fire_entry_intimidate(s, my, opp)
+  s
+}
+
+///|
+fn scripted_value_and_hp(
+  cache : DoubleEvalCache,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+  my_left : @doubles.DoubleAction?,
+  my_right : @doubles.DoubleAction?,
+  opp_left : @doubles.DoubleAction?,
+  opp_right : @doubles.DoubleAction?,
+) -> (Double, Array[Int], Array[Int]) {
+  scripted_value_and_hp_stall(
+    cache, my, opp, my_targets, opp_targets, my_left, my_right, opp_left,
+    opp_right, [],
+  )
+}
+
+///|
+/// `opening_stall` は交代の前に載せる。交代したスロットは 0 に戻る。
+/// 返り値の HP は同速グループの先頭順列で、確率分岐では失敗側。
+fn scripted_value_and_hp_stall(
+  cache : DoubleEvalCache,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+  my_left : @doubles.DoubleAction?,
+  my_right : @doubles.DoubleAction?,
+  opp_left : @doubles.DoubleAction?,
+  opp_right : @doubles.DoubleAction?,
+  opening_stall : Array[Int],
+  opening_switch? : Array[Int] = [],
+) -> (Double, Array[Int], Array[Int]) {
+  let (v, field) = scripted_turn_field(
+    cache, my, opp, my_targets, opp_targets, my_left, my_right, opp_left,
+    opp_right, opening_stall, opening_switch~,
+  )
+  (v, copy_hp_row(field.my_hp), copy_hp_row(field.opp_hp))
+}
+
+///|
+fn scripted_turn_field(
+  cache : DoubleEvalCache,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+  my_left : @doubles.DoubleAction?,
+  my_right : @doubles.DoubleAction?,
+  opp_left : @doubles.DoubleAction?,
+  opp_right : @doubles.DoubleAction?,
+  opening_stall : Array[Int],
+  opening_switch? : Array[Int] = [],
+) -> (Double, DoubleFieldHp) {
+  let state = fresh_field(my, opp)
+  apply_opening_stall(state, opening_stall)
+  apply_opening_switch(state, opening_switch)
+  resolve_opening_turn(
+    cache, state, my, opp, my_targets, opp_targets, my_left, my_right, opp_left,
+    opp_right,
+  )
+}
+
+///|
+/// `state` はすでに初期いかく済み。状態を先に書いてから呼ぶ。
+fn resolve_opening_turn(
+  cache : DoubleEvalCache,
+  state : DoubleFieldHp,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+  my_left : @doubles.DoubleAction?,
+  my_right : @doubles.DoubleAction?,
+  opp_left : @doubles.DoubleAction?,
+  opp_right : @doubles.DoubleAction?,
+  branch_secondary? : Bool = true,
+) -> (Double, DoubleFieldHp) {
+  apply_switch(state, true, true, my_left)
+  apply_switch(state, true, false, my_right)
+  apply_switch(state, false, true, opp_left)
+  apply_switch(state, false, false, opp_right)
+  commit_turn_megas(
+    state, my_left, my_right, opp_left, opp_right, my, opp,
+  )
+  apply_pending_entry_hazards(state, my, opp)
+  fire_entry_intimidate(state, my, opp)
+  let actors : Array[DoubleActor] = []
+  push_mover(actors, true, true, my_left, my, my_targets, state)
+  push_mover(actors, true, false, my_right, my, my_targets, state)
+  push_mover(actors, false, true, opp_left, opp, opp_targets, state)
+  push_mover(actors, false, false, opp_right, opp, opp_targets, state)
+  let orders = action_orders(actors)
+  if orders.length() == 0 {
+    settle_double_guard(state)
+    apply_double_eot(state, my, opp)
+    let v = double_terminal(state, my, opp)
+    return (v, state)
+  }
+  let mut sum = 0.0
+  let mut first = copy_field(state)
+  for i in 0..<orders.length() {
+    let branch = copy_field(state)
+    let v = eval_turn(
+      cache, branch, orders[i], 0, [], 0, false, my, opp,
+      fn(s) { double_terminal(s, my, opp) },
+      branch_secondary=branch_secondary,
+    )
+    if i == 0 {
+      first = branch
+    }
+    sum = sum + v
+  }
+  (sum / orders.length().to_double(), first)
+}
+
+///|
+fn active_from(
+  mon : Combatant,
+  targets : Array[Int],
+  alive : Bool,
+) -> @doubles.DoubleActive {
+  let moves : Array[@doubles.DoubleMoveSpec] = []
+  for i in 0..<mon.moves.length() {
+    let code = if i < targets.length() { targets[i] } else { 0 }
+    moves.push({ id: 0, name: mon.moves[i].name, target: code })
+  }
+  let occ = if alive { @doubles.Alive } else { @doubles.Fainted }
+  { occupant: occ, moves }
+}
+
+///|
+fn side_joints(
+  left : Combatant,
+  right : Combatant,
+  left_targets : Array[Int],
+  right_targets : Array[Int],
+) -> Array[@doubles.DoubleJointAction] {
+  let joints = @doubles.double_joint_actions(
+    active_from(left, left_targets, true),
+    active_from(right, right_targets, true),
+    [@doubles.Alive, @doubles.Alive],
+    @doubles.Alive,
+    @doubles.Alive,
+    false,
+  )
+  expand_mega_joints(joints, has_mega_form(left), has_mega_form(right))
+}
+
+///|
+fn translate_action(action : @doubles.DoubleAction?) -> @doubles.DoubleAction? {
+  match action {
+    None => None
+    Some(@doubles.Use(i)) => Some(@doubles.Use(i))
+    Some(@doubles.Mega(i)) => Some(@doubles.Mega(i))
+    Some(@doubles.BenchTo(i)) => Some(@doubles.BenchTo(i))
+    Some(@doubles.UseOn(i, slot)) => Some(@doubles.UseOn(i, flip_slot(slot)))
+    Some(@doubles.MegaOn(i, slot)) => Some(@doubles.MegaOn(i, flip_slot(slot)))
+  }
+}
+
+///|
+fn translate_joint(j : @doubles.DoubleJointAction) -> @doubles.DoubleJointAction {
+  { left: translate_action(j.left), right: translate_action(j.right) }
+}
+
+///|
+fn matrix_is_constant(data : Array[Array[Double]]) -> Double? {
+  if data.length() == 0 || data[0].length() == 0 {
+    return None
+  }
+  let v = data[0][0]
+  for row in data {
+    for x in row {
+      if x != v {
+        return None
+      }
+    }
+  }
+  Some(v)
+}
+
+///|
+fn row_dominated(data : Array[Array[Double]], i : Int) -> Bool {
+  let cols = data[i].length()
+  for k in 0..<data.length() {
+    if k == i {
+      continue
+    }
+    let mut ge_all = true
+    let mut gt_one = false
+    let mut c = 0
+    while c < cols && ge_all {
+      if data[k][c] < data[i][c] {
+        ge_all = false
+      } else if data[k][c] > data[i][c] {
+        gt_one = true
+      }
+      c = c + 1
+    }
+    if ge_all && gt_one {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn col_dominated(data : Array[Array[Double]], j : Int) -> Bool {
+  let rows = data.length()
+  let cols = data[0].length()
+  for k in 0..<cols {
+    if k == j {
+      continue
+    }
+    let mut le_all = true
+    let mut lt_one = false
+    let mut r = 0
+    while r < rows && le_all {
+      if data[r][k] > data[r][j] {
+        le_all = false
+      } else if data[r][k] < data[r][j] {
+        lt_one = true
+      }
+      r = r + 1
+    }
+    if le_all && lt_one {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn project_matrix(
+  data : Array[Array[Double]],
+  rows : Array[Int],
+  cols : Array[Int],
+) -> Array[Array[Double]] {
+  let out : Array[Array[Double]] = []
+  for r in rows {
+    let row = Array::make(cols.length(), 0.0)
+    for c in 0..<cols.length() {
+      row[c] = data[r][cols[c]]
+    }
+    out.push(row)
+  }
+  out
+}
+
+///|
+/// 厳密に支配される純戦略を落とす。零和の値は変わらない。
+fn eliminate_dominated(data : Array[Array[Double]]) -> Array[Array[Double]] {
+  let mut cur = data
+  let mut changed = true
+  while changed {
+    changed = false
+    if cur.length() == 0 || cur[0].length() == 0 {
+      return data
+    }
+    let keep_r : Array[Int] = []
+    for i in 0..<cur.length() {
+      if !row_dominated(cur, i) {
+        keep_r.push(i)
+      }
+    }
+    let keep_c : Array[Int] = []
+    for j in 0..<cur[0].length() {
+      if !col_dominated(cur, j) {
+        keep_c.push(j)
+      }
+    }
+    if keep_r.length() == 0 || keep_c.length() == 0 {
+      return data
+    }
+    if keep_r.length() != cur.length() || keep_c.length() != cur[0].length() {
+      cur = project_matrix(cur, keep_r, keep_c)
+      changed = true
+    }
+  }
+  cur
+}
+
+///|
+fn nash_value_of(
+  data : Array[Array[Double]],
+  config : NashSolverConfig,
+) -> Double raise NashCliError {
+  match matrix_is_constant(data) {
+    Some(v) => v
+    None => {
+      let reduced = eliminate_dominated(data)
+      match matrix_is_constant(reduced) {
+        Some(v) => v
+        None =>
+          match @nash.FiniteMatrix::new(reduced) {
+            Err(_) => raise InvalidJson("double joint matrix was rejected")
+            Ok(m) => solve_with_fallback(m, config~).value
+          }
+      }
+    }
+  }
+}
+
+///|
+fn joint_matrix_value(
+  cache : DoubleEvalCache,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+  config : NashSolverConfig,
+) -> Double raise NashCliError {
+  if my.length() < 4 || opp.length() < 4 {
+    raise InvalidJson("double turn expects 4 pokemon on each side")
+  }
+  let my_js = side_joints(my[0], my[1], my_targets[0], my_targets[1])
+  let opp_raw = side_joints(opp[0], opp[1], opp_targets[0], opp_targets[1])
+  let opp_js : Array[@doubles.DoubleJointAction] = []
+  for j in opp_raw {
+    opp_js.push(translate_joint(j))
+  }
+  if my_js.length() == 0 || opp_js.length() == 0 {
+    return 0.0
+  }
+  let data : Array[Array[Double]] = []
+  for mine in my_js {
+    let row = Array::make(opp_js.length(), 0.0)
+    for j in 0..<opp_js.length() {
+      let opp_j = opp_js[j]
+      let (v, _, _) = scripted_value_and_hp(
+        cache,
+        my,
+        opp,
+        my_targets,
+        opp_targets,
+        mine.left,
+        mine.right,
+        opp_j.left,
+        opp_j.right,
+      )
+      row[j] = v
+    }
+    data.push(row)
+  }
+  nash_value_of(data, config)
+}
+
+///|
+fn cell_key(
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+) -> String {
+  let mut s = "M"
+  for i in 0..<my.length() {
+    s = s + "#" + mon_cache_key(my[i], my_targets[i])
+  }
+  s = s + "#O"
+  for i in 0..<opp.length() {
+    s = s + "#" + mon_cache_key(opp[i], opp_targets[i])
+  }
+  s
+}
+
+///|
+fn cached_lead_value(
+  cache : DoubleEvalCache,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+  config : NashSolverConfig,
+) -> Double raise NashCliError {
+  let key = cell_key(my, opp, my_targets, opp_targets)
+  match cache.cell.get(key) {
+    Some(v) => v
+    None => {
+      let v = joint_matrix_value(
+        cache, my, opp, my_targets, opp_targets, config,
+      )
+      cache.cell[key] = v
+      v
+    }
+  }
+}
+
+///|
+fn take4(
+  team : Array[Combatant],
+  targets : Array[Array[Int]],
+  bring : @doubles.DoubleBring,
+) -> (Array[Combatant], Array[Array[Int]]) raise NashCliError {
+  let idx = [bring.leads.0, bring.leads.1, bring.bench.0, bring.bench.1]
+  let mons : Array[Combatant] = []
+  let ts : Array[Array[Int]] = []
+  for i in idx {
+    if i < 0 || i >= team.length() || i >= targets.length() {
+      raise InvalidJson("double bring index out of range")
+    }
+    mons.push(team[i])
+    ts.push(targets[i])
+  }
+  (mons, ts)
+}
+
+///|
+/// `format=double` の選出利得。行も列も `double_brings`（6 体なら 90）。
+fn double_selection_matrix(
+  team : Array[Combatant],
+  opponent : Array[Combatant],
+  my_targets : Array[Array[Int]],
+  opp_targets : Array[Array[Int]],
+  mode : DoubleTurnMode,
+  config : NashSolverConfig,
+) -> @nash.FiniteMatrix raise NashCliError {
+  if my_targets.length() != team.length() ||
+    opp_targets.length() != opponent.length() {
+    raise InvalidJson("double move targets must align with team members")
+  }
+  let brings = @doubles.double_brings(team.length())
+  let n = brings.length()
+  if n == 0 {
+    raise InvalidJson("double_brings is empty")
+  }
+  let cache = new_double_eval()
+  let data : Array[Array[Double]] = []
+  match mode {
+    AllTargets =>
+      for i in 0..<n {
+        let (my_sq, my_tg) = take4(team, my_targets, brings[i])
+        let row = Array::make(n, 0.0)
+        for j in 0..<n {
+          let (op_sq, op_tg) = take4(opponent, opp_targets, brings[j])
+          row[j] = cached_lead_value(cache, my_sq, op_sq, my_tg, op_tg, config)
+        }
+        data.push(row)
+      }
+    Rollout(trials, seed, turn_limit) => {
+      let rng = seeded_rng(seed)
+      for i in 0..<n {
+        let (my_sq, my_tg) = take4(team, my_targets, brings[i])
+        let row = Array::make(n, 0.0)
+        for j in 0..<n {
+          let (op_sq, op_tg) = take4(opponent, opp_targets, brings[j])
+          row[j] = double_joint_rollout_value(
+            cache,
+            my_sq,
+            op_sq,
+            my_tg,
+            op_tg,
+            config,
+            rng,
+            trials,
+            turn_limit,
+            default_rollout_epsilon,
+          )
+        }
+        data.push(row)
+      }
+    }
+    Exact(turn_limit) =>
+      for i in 0..<n {
+        let (my_sq, my_tg) = take4(team, my_targets, brings[i])
+        let row = Array::make(n, 0.0)
+        for j in 0..<n {
+          let (op_sq, op_tg) = take4(opponent, opp_targets, brings[j])
+          row[j] = double_dp_cell(
+            cache, my_sq, op_sq, my_tg, op_tg, config, turn_limit,
+          )
+        }
+        data.push(row)
+      }
+  }
+  match @nash.FiniteMatrix::new(data) {
+    Ok(m) => m
+    Err(_) => raise InvalidJson("double selection matrix was rejected")
+  }
+}

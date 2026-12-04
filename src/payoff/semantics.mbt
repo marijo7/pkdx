@@ -39,6 +39,13 @@ pub const AUTO_SCREEN_SEED : UInt64 = 42
 pub const AUTO_SCREEN_KEEP_TOP : Double = 0.3
 
 ///|
+/// `format=double` で `team_payoff_model` を省略したときの `double_dp` の
+/// `turn_limit`。#256 後の 90×90（debug、技を持たない計測チーム）は、
+/// 範囲技の深さ 1 が 5.9 秒、単体技の深さ 1 が 21 秒。深さ 2 は範囲技で
+/// 133 秒、単体技は 1 行が 12 秒を超えるため外挿で約 29 分。既定は深さ 1。
+pub const DOUBLE_DEFAULT_DP_TURN_LIMIT : Int = 1
+
+///|
 /// Team-level payoff model for converting Pokemon team matchups into zero-sum
 /// selection matrices.
 ///
@@ -51,9 +58,33 @@ pub const AUTO_SCREEN_KEEP_TOP : Double = 0.3
 ///   below `keep_top_quantile` (by mean screening value), then evaluates only
 ///   the retained sub-matrix with SwitchingGame DP (`DP_TURN_LIMIT`).
 ///   `keep_top_quantile >= 1.0` short-circuits to the plain SwitchingGame path.
+/// - `DoubleTurnGame(AllTargets)` はダブルの 1 ターン。先発 2 体の同時行動を
+///   Nash で評価し、終端は HP 比。選出は `double_brings` の 90 行。
+///   シングルの SwitchingGame とは別経路。
+/// - `DoubleTurnGame(Rollout(trials, seed, turn_limit))` は同じ同時行動行列の
+///   終端を、先発 1 ターンを含めて `turn_limit` ターン先までのモンテカルロ
+///   期待値にする。CLI は `double_rollout:<trials>:<seed>:<turn_limit>`。
+/// - `DoubleTurnGame(Exact(turn_limit))` は同じ選出を、数ターンの厳密 DP で
+///   評価する。各ノードの同時行動行列で Nash を解き、`turn_limit` で HP 比に
+///   する。CLI は `double_dp:<turn_limit>`。`turn_limit <= 1` は `AllTargets`
+///   と同じ 1 ターン。
+pub(all) enum DoubleTurnMode {
+  AllTargets
+  Rollout(Int, UInt64, Int)
+  Exact(Int)
+} derive(Debug, Eq)
+
+///|
+pub extend DoubleTurnMode with Debug::{to_repr}
+
+///|
+pub extend DoubleTurnMode with Eq::{not_equal, equal}
+
+///|
 pub(all) enum TeamPayoffModel {
   SwitchingGame(Int)
   ScreenedSwitchingGame(Int, UInt64, Double, Int)
+  DoubleTurnGame(DoubleTurnMode)
 } derive(Debug, Eq)
 
 ///|
