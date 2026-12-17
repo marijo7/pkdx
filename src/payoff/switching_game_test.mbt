@@ -1,5 +1,5 @@
 ///|
-/// Helper: dummy team of `n` Pokemon, each with HP `hp`, one damage move,
+/// Helper: dummy team of `n` Pokemon, each with max HP `hp`, one damage move,
 /// identical stats — used for terminal/action unit tests where stat details
 /// don't matter.
 fn build_dummy_team(n : Int, hp : Int) -> Array[@payoff.Combatant] {
@@ -8,6 +8,7 @@ fn build_dummy_team(n : Int, hp : Int) -> Array[@payoff.Combatant] {
     mk_combatant(
       mk_pokemon("", "ノーマル", "", hp, 100, 100, 100, 100, 100),
       [mk_move("mv", "ノーマル", @model.Physical, 60)],
+      actual_stats=Some([hp, 0, 0, 0, 0, 0]),
     ),
   )
   for i in 0..<n {
@@ -24,6 +25,7 @@ fn build_dummy_team(n : Int, hp : Int) -> Array[@payoff.Combatant] {
         100,
       ),
       [mk_move("mv", "ノーマル", @model.Physical, 60)],
+      actual_stats=Some([hp, 0, 0, 0, 0, 0]),
     )
   }
   out
@@ -45,7 +47,9 @@ test "state_is_hashable_and_distinguishes_meaningful_fields" {
     my_status: [@model.None, @model.None, @model.None],
     opp_status: [@model.None, @model.None, @model.None],
     my_must_recharge: [false, false, false],
+    my_crit_boost: [0, 0, 0],
     opp_must_recharge: [false, false, false],
+    opp_crit_boost: [0, 0, 0],
     my_item_consumed: [false, false, false],
     my_disguise_busted: [false, false, false],
     opp_item_consumed: [false, false, false],
@@ -101,6 +105,7 @@ test "state_is_hashable_and_distinguishes_meaningful_fields" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let same : @payoff.SwitchingGameState = {
     my_active: 0,
@@ -116,7 +121,9 @@ test "state_is_hashable_and_distinguishes_meaningful_fields" {
     my_status: [@model.None, @model.None, @model.None],
     opp_status: [@model.None, @model.None, @model.None],
     my_must_recharge: [false, false, false],
+    my_crit_boost: [0, 0, 0],
     opp_must_recharge: [false, false, false],
+    opp_crit_boost: [0, 0, 0],
     my_item_consumed: [false, false, false],
     my_disguise_busted: [false, false, false],
     opp_item_consumed: [false, false, false],
@@ -172,6 +179,7 @@ test "state_is_hashable_and_distinguishes_meaningful_fields" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let diff_active = { ..base, my_active: 1 }
   let diff_hp = { ..base, my_hps: [99, 100, 100] }
@@ -211,7 +219,9 @@ test "terminal_value_all_my_fainted_returns_minus_one" {
     my_status: [@model.None, @model.None, @model.None],
     opp_status: [@model.None, @model.None, @model.None],
     my_must_recharge: [false, false, false],
+    my_crit_boost: [0, 0, 0],
     opp_must_recharge: [false, false, false],
+    opp_crit_boost: [0, 0, 0],
     my_item_consumed: [false, false, false],
     my_disguise_busted: [false, false, false],
     opp_item_consumed: [false, false, false],
@@ -267,6 +277,7 @@ test "terminal_value_all_my_fainted_returns_minus_one" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   match @payoff.terminal_value(state, team_a, team_b, 5) {
     Some(v) => @debug.assert_eq(v, -1.0)
@@ -292,7 +303,9 @@ test "terminal_value_all_opp_fainted_returns_plus_one" {
     my_status: [@model.None, @model.None, @model.None],
     opp_status: [@model.None, @model.None, @model.None],
     my_must_recharge: [false, false, false],
+    my_crit_boost: [0, 0, 0],
     opp_must_recharge: [false, false, false],
+    opp_crit_boost: [0, 0, 0],
     my_item_consumed: [false, false, false],
     my_disguise_busted: [false, false, false],
     opp_item_consumed: [false, false, false],
@@ -348,6 +361,7 @@ test "terminal_value_all_opp_fainted_returns_plus_one" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   match @payoff.terminal_value(state, team_a, team_b, 5) {
     Some(v) => @debug.assert_eq(v, 1.0)
@@ -375,7 +389,9 @@ test "terminal_value_turn_limit_reached_returns_hp_ratio_in_signed_range" {
     my_status: [@model.None, @model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -431,6 +447,7 @@ test "terminal_value_turn_limit_reached_returns_hp_ratio_in_signed_range" {
     my_traced: [],
     opp_traced: [],
     turn: 3,
+    stat_herb_live: 0,
   }
   match @payoff.terminal_value(state, team_a, team_b, 3) {
     Some(v) => assert_true((v - -0.25).abs() < 1.0e-9)
@@ -456,7 +473,9 @@ test "terminal_value_both_alive_before_limit_returns_none" {
     my_status: [@model.None, @model.None, @model.None],
     opp_status: [@model.None, @model.None, @model.None],
     my_must_recharge: [false, false, false],
+    my_crit_boost: [0, 0, 0],
     opp_must_recharge: [false, false, false],
+    opp_crit_boost: [0, 0, 0],
     my_item_consumed: [false, false, false],
     my_disguise_busted: [false, false, false],
     opp_item_consumed: [false, false, false],
@@ -512,6 +531,7 @@ test "terminal_value_both_alive_before_limit_returns_none" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   match @payoff.terminal_value(state, team_a, team_b, 5) {
     Some(_) => assert_true(false)
@@ -586,7 +606,9 @@ test "value_returns_terminal_value_for_terminal_state" {
     my_status: [@model.None, @model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -642,6 +664,7 @@ test "value_returns_terminal_value_for_terminal_state" {
     my_traced: [],
     opp_traced: [],
     turn: 5,
+    stat_herb_live: 0,
   }
   let cache : @hashmap.HashMap[@payoff.SwitchingGameState, Double] = @hashmap.HashMap([])
   let stats = @payoff.new_stats()
@@ -684,7 +707,9 @@ test "value_caches_result_via_value_stats" {
     my_status: [@model.None, @model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -740,6 +765,7 @@ test "value_caches_result_via_value_stats" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let cache : @hashmap.HashMap[@payoff.SwitchingGameState, Double] = @hashmap.HashMap([])
   let stats = @payoff.new_stats()
@@ -822,7 +848,9 @@ test "transition_attack_vs_attack_resolves_sequentially_by_speed" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -878,6 +906,7 @@ test "transition_attack_vs_attack_resolves_sequentially_by_speed" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let next = @payoff.transition(state, UseMove(0), UseMove(0), [fast], [slow])
   @debug.assert_eq(next.opp_hps[0], 0)
@@ -918,7 +947,9 @@ test "transition_attack_vs_switch_damages_newly_switched_target" {
     my_status: [@model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -974,6 +1005,7 @@ test "transition_attack_vs_switch_damages_newly_switched_target" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let next = @payoff.transition(state, UseMove(0), Switch(1), my_team, opp_team)
   @debug.assert_eq(next.opp_active, 1)
@@ -1019,7 +1051,9 @@ test "transition_switch_vs_switch_updates_actives_only_without_damage" {
     my_status: [@model.None, @model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -1075,6 +1109,7 @@ test "transition_switch_vs_switch_updates_actives_only_without_damage" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let next = @payoff.transition(state, Switch(1), Switch(1), my_team, opp_team)
   @debug.assert_eq(next.my_active, 1)
@@ -1231,7 +1266,9 @@ test "state_ranks_distinguish_otherwise_identical_states" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -1287,6 +1324,7 @@ test "state_ranks_distinguish_otherwise_identical_states" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let boosted = { ..base, my_ranks: [2, 0, 0, 0, 0] }
   assert_true(base != boosted)
@@ -1337,7 +1375,9 @@ test "transition_priority_move_outpaces_faster_opponent" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -1393,6 +1433,7 @@ test "transition_priority_move_outpaces_faster_opponent" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let next = @payoff.transition(state, UseMove(0), UseMove(0), [slow_prio], [
     fast_normal,
@@ -1430,7 +1471,9 @@ test "transition_sword_dance_raises_attacker_rank_by_two" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -1486,6 +1529,7 @@ test "transition_sword_dance_raises_attacker_rank_by_two" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let next = @payoff.transition(state, UseMove(0), UseMove(0), [me], [opp])
   @debug.assert_eq(next.my_ranks[0], 2)
@@ -1519,7 +1563,9 @@ test "transition_rank_clamps_to_plus_two_after_two_sword_dances" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -1575,6 +1621,7 @@ test "transition_rank_clamps_to_plus_two_after_two_sword_dances" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   state = @payoff.transition(state, UseMove(0), UseMove(0), [me], [opp])
   @debug.assert_eq(state.my_ranks[0], 2)
@@ -1619,7 +1666,9 @@ test "transition_switch_resets_active_ranks_to_zero" {
     my_status: [@model.None, @model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -1675,6 +1724,7 @@ test "transition_switch_resets_active_ranks_to_zero" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let next = @payoff.transition(state, Switch(1), Switch(1), my_team, opp_team)
   // Both sides' ranks reset to the zero vector.
@@ -1710,7 +1760,9 @@ test "transition_rank_affects_damage_sword_dance_increases_output" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -1766,6 +1818,7 @@ test "transition_rank_affects_damage_sword_dance_increases_output" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let boosted : @payoff.SwitchingGameState = { ..neutral, my_ranks: [2, 0, 0, 0, 0] }
   let after_neutral = @payoff.transition(neutral, UseMove(0), UseMove(0), [me], [opp])
@@ -1945,7 +1998,9 @@ fn mk_mega_state_1v1(
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -2001,6 +2056,7 @@ fn mk_mega_state_1v1(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 
@@ -2214,7 +2270,9 @@ test "transition_mega_vs_switch_damages_newly_switched_target" {
     my_status: [@model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -2270,6 +2328,7 @@ test "transition_mega_vs_switch_damages_newly_switched_target" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let next = @payoff.transition(state, Mega(0), Switch(1), [me], opp_team)
   @debug.assert_eq(next.opp_active, 1)
@@ -2333,7 +2392,9 @@ test "mega_persists_after_switch_out_and_back_in" {
     my_status: [@model.None, @model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -2389,6 +2450,7 @@ test "mega_persists_after_switch_out_and_back_in" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   // Turn 1: mega slot 0.
   let after_mega = @payoff.transition(state, Mega(0), UseMove(0), [me_0, me_1], [opp])
@@ -2620,10 +2682,10 @@ fn switching_game_winrate_no_prune(
   let my_hps = Array::make(my_team.length(), 0)
   let opp_hps = Array::make(opp_team.length(), 0)
   for i in 0..<my_team.length() {
-    my_hps[i] = my_team[i].pokemon.hp
+    my_hps[i] = @payoff.combatant_max_hp(my_team[i])
   }
   for i in 0..<opp_team.length() {
-    opp_hps[i] = opp_team[i].pokemon.hp
+    opp_hps[i] = @payoff.combatant_max_hp(opp_team[i])
   }
   let my_megaed = Array::make(my_team.length(), false)
   let opp_megaed = Array::make(opp_team.length(), false)
@@ -2641,7 +2703,9 @@ fn switching_game_winrate_no_prune(
     my_status: @payoff.zero_status(my_team.length()),
     opp_status: @payoff.zero_status(opp_team.length()),
     my_must_recharge: Array::make(my_team.length(), false),
+    my_crit_boost: Array::make(my_team.length(), 0),
     opp_must_recharge: Array::make(opp_team.length(), false),
+    opp_crit_boost: Array::make(opp_team.length(), 0),
     my_item_consumed: Array::make(my_team.length(), false),
     my_disguise_busted: Array::make(my_team.length(), false),
     opp_item_consumed: Array::make(opp_team.length(), false),
@@ -2697,6 +2761,7 @@ fn switching_game_winrate_no_prune(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let cache : @hashmap.HashMap[@payoff.SwitchingGameState, Double] = @hashmap.HashMap([])
   let stats = @payoff.new_stats()
@@ -2807,7 +2872,9 @@ test "value_accepts_explicit_alpha_beta_and_matches_default" {
     my_status: [@model.None, @model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false, false],
@@ -2863,6 +2930,7 @@ test "value_accepts_explicit_alpha_beta_and_matches_default" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let cache1 : @hashmap.HashMap[@payoff.SwitchingGameState, Double] = @hashmap.HashMap([])
   let cache2 : @hashmap.HashMap[@payoff.SwitchingGameState, Double] = @hashmap.HashMap([])
@@ -3010,7 +3078,9 @@ test "Amaeru lowers opp Atk -2 this turn, slower physical damage reduced" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -3066,6 +3136,7 @@ test "Amaeru lowers opp Atk -2 this turn, slower physical damage reduced" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let ns_amaeru = @payoff.transition(state, UseMove(0), UseMove(0), [fast], [slow])
   let damage_with_amaeru = 200 - ns_amaeru.my_hps[0]
@@ -3112,7 +3183,9 @@ test "recoil 1/2 subtracts half of damage from attacker HP" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -3168,6 +3241,7 @@ test "recoil 1/2 subtracts half of damage from attacker HP" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let ns = @payoff.transition(state, UseMove(0), UseMove(0), [attacker], [defender])
   let dmg_dealt = 200 - ns.opp_hps[0]
@@ -3208,7 +3282,9 @@ test "self_ko zeroes attacker HP even when hitting Ghost (dmg=0)" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -3264,6 +3340,7 @@ test "self_ko zeroes attacker HP even when hitting Ghost (dmg=0)" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let ns = @payoff.transition(state, UseMove(0), UseMove(0), [attacker], [ghost])
   // Ghost ist immune to the Normal-type self-destruct, so defender HP untouched.
@@ -3300,7 +3377,9 @@ test "recharge move forces attacker skip on the turn after the hit lands" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -3356,6 +3435,7 @@ test "recharge move forces attacker skip on the turn after the hit lands" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let outs1 = @payoff.attempt_turn_with_cache(
     s0,
@@ -3419,7 +3499,9 @@ test "must_recharge forces attacker UseMove to skip and clears after one turn" {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [true],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -3475,6 +3557,7 @@ test "must_recharge forces attacker UseMove to skip and clears after one turn" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let outs = @payoff.attempt_turn_with_cache(
     state,

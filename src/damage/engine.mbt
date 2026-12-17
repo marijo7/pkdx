@@ -89,6 +89,12 @@ pub fn calc_damage(input : @model.DamageCalcInput) -> @model.DamageCalcResult {
   // 下流の ability / item / wall / weather / ruin 分岐は必ず sr.effective_physical
   // 由来のこのフラグを参照すること (mv.category を直接参照してはならない)。
   let is_physical = sr.effective_physical
+  let physical_status : @model.StatusCondition = if is_physical &&
+    input.stat_system == @model.Champions {
+    input.atk_status_condition
+  } else {
+    None
+  }
   let is_special = !sr.effective_physical
   // ボディプレスは攻撃側のDefenseを攻撃値として使う物理技。
   // Attack系の補正（ちからもち・はりきり・ハチマキ等）は適用されず、
@@ -194,7 +200,12 @@ pub fn calc_damage(input : @model.DamageCalcInput) -> @model.DamageCalcResult {
     }
   } else if atk_ability.length() > 0 {
     atk_stat = apply_atk_ability_stat(
-      atk_ability, is_physical, weather, field, atk_stat,
+      atk_ability,
+      is_physical,
+      weather,
+      field,
+      atk_stat,
+      status=physical_status,
     )
   }
 
@@ -305,6 +316,7 @@ pub fn calc_damage(input : @model.DamageCalcInput) -> @model.DamageCalcResult {
         p,
         weather,
         force_contact=sr.force_contact,
+        physical_status~,
       )
     }
     if atk_item.length() > 0 {
@@ -483,6 +495,13 @@ pub fn calc_damage(input : @model.DamageCalcInput) -> @model.DamageCalcResult {
         }
       }
 
+      // Sniper (スナイパー): 急所に当たったときだけ 1.5 倍。急所 1.5 倍と
+      // 掛け合わせて 2.25 倍 (champout TOKUSEIINFO_SYN_097)。Showdown は
+      // `onModifyDamage` (最終 mod) で `chainModify(1.5)`。
+      if input.critical && atk_ability == "スナイパー" {
+        dmg = round5(dmg, 6144)
+      }
+
       // Walls (Reflect / Light Screen / Aurora Veil).
       // Inserted between ability finals and Tinted Lens — matches the
       // Showdown final-mod chain. Critical, screen_pierce (move-side bypass),
@@ -604,6 +623,7 @@ pub fn calc_damage(input : @model.DamageCalcInput) -> @model.DamageCalcResult {
   // the resulting `def_stage + offset` to `compute_def_at_stage` per hit
   // and surfaces `def_stage_after` to downstream payoff fanout (#93/#97).
   let stamina_active = is_stamina_ability(def_ability) && triggers_stamina(mv)
+  let holds_focus_sash = def_item == "きあいのタスキ"
 
   // Build the variants[] payload. Each variant carries one hits_count
   // possibility and its probability mass.
@@ -688,7 +708,11 @@ pub fn calc_damage(input : @model.DamageCalcInput) -> @model.DamageCalcResult {
     }
     let v_min = cumulative[0]
     let v_max = cumulative[15]
-    let v_ko = calc_ko_text(cumulative, def_hp)
+    let v_ko = calc_ko_text(
+      cumulative,
+      def_hp,
+      first_hit_survives=holds_focus_sash && hits_count == 1,
+    )
     variants.push({
       probability: prob,
       hits,
@@ -830,8 +854,16 @@ fn immune_result(def_hp : Int) -> @model.DamageCalcResult {
 }
 
 ///|
-fn calc_ko_text(damages : FixedArray[Int], def_hp : Int) -> String {
-  for n = 1; n < 5; n = n + 1 {
+/// `first_hit_survives`: きあいのタスキ (ITEMINFO_SYN_275「ＨＰ満タンの時 一撃で
+/// ひんしになる技のダメージを受けると ＨＰを１残して耐える」)。残った HP1 は 2 発目で
+/// 倒れ、その乱数は n = 2 の判定がすでに数えるので、1 発の判定だけを飛ばす。
+fn calc_ko_text(
+  damages : FixedArray[Int],
+  def_hp : Int,
+  first_hit_survives? : Bool = false,
+) -> String {
+  let first_n = if first_hit_survives { 2 } else { 1 }
+  for n = first_n; n < 5; n = n + 1 {
     let mut ko_count = 0
     for i = 0; i < 16; i = i + 1 {
       if damages[i] * n >= def_hp {

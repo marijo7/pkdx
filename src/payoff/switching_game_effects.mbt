@@ -354,7 +354,8 @@ pub fn secondary_gated_move(
   if mv.power <= 0 {
     return if mv.flinch_chance > 0 { { ..mv, flinch_chance: 0 } } else { mv }
   }
-  // 追加効果 (状態異常 / ひるみ) をすべて落とした写し。能力変化は残す。
+  // 追加効果 (状態異常 / ひるみ) をすべて落とした写し。相手への確定能力低下は
+  // `opp_drop_secondary_gated` が落とす (DP 呼び出し側で別に適用)。自分への能力変化は残す。
   // ちからずく の 1.3 倍が乗る集合は `move_has_sheer_force_effect` (この写しで
   // 消える chance > 0 の状態異常と flinch_chance)。
   let no_secondary = @damage.clear_damaging_secondaries(mv)
@@ -375,6 +376,39 @@ pub fn secondary_gated_move(
     return no_secondary
   }
   mv
+}
+
+///|
+/// ダメージ技の相手への確定能力低下 (`stat_effects` の対象 1) は追加効果として扱い、
+/// `secondary_gated_move` と同じ規則で落とした写しを返す (DP / MC / ダブルで共通の SSoT)。
+/// - `hp_lost <= 0`: この命中で相手の HP が 1 も減らなかった。ばけのかわ の chip は HP を減らすので付く。
+/// - 攻撃側が ちからずく (`ability_strips_secondaries`): 追加効果を失う (1.3 倍は
+///   `move_has_sheer_force_effect` 側)。
+/// - 受け手が りんぷん (`ability_blocks_secondary`): 追加効果を全て止める。`defender_ability_seen`
+///   はかたやぶりで見ない特性を渡す (`defender_ability_for_move`)。
+/// 変化技 (`power = 0`) と自分への変化 (対象 0) は触らない。対象 1 が無い技は同じ `mv` を返す。
+/// 相手の生存・交代・クリアボディ等の遮断は `apply_stat_effects` 側で従来どおり見る。
+pub fn opp_drop_secondary_gated(
+  mv : @model.Move,
+  hp_lost : Int,
+  attacker_ability : String,
+  defender_ability_seen : String,
+) -> @model.Move {
+  if mv.power <= 0 || !has_effect_target(mv, 1) {
+    return mv
+  }
+  if hp_lost > 0 &&
+    !ability_strips_secondaries(attacker_ability) &&
+    !ability_blocks_secondary(defender_ability_seen) {
+    return mv
+  }
+  let kept : Array[@model.StatEffect] = []
+  for eff in mv.stat_effects {
+    if eff.target != 1 {
+      kept.push(eff)
+    }
+  }
+  { ..mv, stat_effects: kept }
 }
 
 ///|
@@ -1206,7 +1240,7 @@ pub fn apply_item_post_damage_proc_fanout(
     state.opp_megaed[defender_slot]
   }
   let defender = effective_combatant(defender_team[defender_slot], def_megaed)
-  let max_hp = defender.pokemon.hp
+  let max_hp = combatant_max_hp(defender)
   let post_hp = if defender_is_me {
     state.my_hps[defender_slot]
   } else {
@@ -1343,7 +1377,9 @@ fn with_status_set(
     my_status,
     opp_status,
     my_must_recharge: state.my_must_recharge.copy(),
+    my_crit_boost: state.my_crit_boost.copy(),
     opp_must_recharge: state.opp_must_recharge.copy(),
+    opp_crit_boost: state.opp_crit_boost.copy(),
     my_item_consumed: state.my_item_consumed.copy(),
     opp_item_consumed: state.opp_item_consumed.copy(),
     my_disguise_busted: state.my_disguise_busted.copy(),
@@ -1399,26 +1435,14 @@ fn with_status_set(
     my_traced: state.my_traced.copy(),
     opp_traced: state.opp_traced.copy(),
     turn: state.turn,
+    stat_herb_live: state.stat_herb_live,
   }
-}
-
-///|
-/// やけど / どく / もうどく のターン終了ダメージの分母。
-///
-/// バトルの HP プール、初期 HP、終端の HP 比は `pokemon.hp` (実数値) を使う。
-/// `effective_hp` は同じ数を種族値とみなして Lv50 の投資込み HP を返すので、
-/// `actual_stats` が無いときはプールより大きい。slip の分母にそれを使うと
-/// 1/16・1/8 より大きい割合になり、DP (16 乱数の平均) と MC (16 乱数の 1 つ)
-/// が瀕死の閾値のどちら側にいるかで値が割れる。砂・たべのこし・やどりぎ は
-/// 従来どおり `effective_hp`。
-fn status_slip_max_hp(c : Combatant) -> Int {
-  c.pokemon.hp
 }
 
 ///|
 /// Apply one end-of-turn slip / counter update for the given active slot.
 /// Returns `(new_hp, new_status)`. HP never falls below 0 from slip damage.
-/// `max_hp` is the battle pool (`status_slip_max_hp`), not `effective_hp`.
+/// `max_hp` is the battle pool (`combatant_max_hp`).
 /// - Burn / Poison: subtract max_hp / 16 or max_hp / 8 respectively.
 /// - BadPoison(n): subtract max_hp * min(n+1, TOXIC_MAX_TICKS) / 16 and
 ///   advance to BadPoison(min(n+1, TOXIC_MAX_TICKS)).
@@ -1486,7 +1510,7 @@ fn eot_slip_holder(
   let eff = effective_combatant(team[slot], is_mega)
   eot_slip_active(
     hps[slot],
-    status_slip_max_hp(team[slot]),
+    combatant_max_hp(team[slot]),
     status[slot],
     ability=eff.ability,
     weather=state.weather,
@@ -1594,8 +1618,8 @@ pub fn apply_eot(
   let opp_hps = state.opp_hps.copy()
   let my_status = state.my_status.copy()
   let opp_status = state.opp_status.copy()
-  let my_max = effective_hp(my_team[state.my_active])
-  let opp_max = effective_hp(opp_team[state.opp_active])
+  let my_max = combatant_max_hp(my_team[state.my_active])
+  let opp_max = combatant_max_hp(opp_team[state.opp_active])
 
   // === Step 1: 天候ダメ (Sand chip) ===
   // Gen9 Sand deals max/16 chip damage at EOT to every active Pokemon that is
@@ -1762,8 +1786,7 @@ pub fn apply_eot(
 
   // === Step 4: 状態異常 slip ===
   // Burn / Poison / BadPoison / Drowsy → Sleep の counter 遷移を含む。
-  // 分母はバトルの HP プール (`status_slip_max_hp`)。`my_max` / `opp_max`
-  // (`effective_hp`) は砂・回復・やどりぎ用で、slip には使わない。
+  // 分母はバトルの HP プール (`combatant_max_hp`)。
   // `eot_slip_active` は HP<=0 で早期 return するので、Sand or Leech で HP=0
   // になったスロットは status slip を観測しない (= HP は不変、status counter
   // も不変)。これは mainline 挙動 (faint 後の status は燃え尽きない / Toxic
@@ -1789,7 +1812,7 @@ pub fn apply_eot(
 
   // === Step 4-bis: バインド ===
   // 状態異常 slip の後、ねがいごとの前。両方 0 のときは HP 配列を書かない。
-  // 分母は slip と同じ `status_slip_max_hp`。特性はメガ後。MC は書き戻し後の raw。
+  // 分母は slip と同じ `combatant_max_hp`。特性はメガ後。MC は書き戻し後の raw。
   // 自分側を先に処理し、そのダメージで付与元が倒れたら相手側は解除だけする。
   let (my_bind_next, opp_bind_next) = if state.my_bind <= 0 && state.opp_bind <= 0 {
     (0, 0)
@@ -1803,8 +1826,8 @@ pub fn apply_eot(
       state.opp_bind,
       my_hps[state.my_active],
       opp_hps[state.opp_active],
-      status_slip_max_hp(my_team[state.my_active]),
-      status_slip_max_hp(opp_team[state.opp_active]),
+      combatant_max_hp(my_team[state.my_active]),
+      combatant_max_hp(opp_team[state.opp_active]),
       effective_combatant(my_team[state.my_active], my_mega).ability,
       effective_combatant(opp_team[state.opp_active], opp_mega).ability,
       my_team[state.my_active].item,
@@ -1842,7 +1865,7 @@ pub fn apply_eot(
   if my_wish_turns_new == 0 {
     let active = state.my_active
     if active >= 0 && active < my_hps.length() && my_hps[active] > 0 {
-      let slot_max = effective_hp(my_team[active])
+      let slot_max = combatant_max_hp(my_team[active])
       add_hp_capped(my_hps, active, slot_max / 2, slot_max)
     }
     my_wish_turns_new = -1
@@ -1854,7 +1877,7 @@ pub fn apply_eot(
   if opp_wish_turns_new == 0 {
     let active = state.opp_active
     if active >= 0 && active < opp_hps.length() && opp_hps[active] > 0 {
-      let slot_max = effective_hp(opp_team[active])
+      let slot_max = combatant_max_hp(opp_team[active])
       add_hp_capped(opp_hps, active, slot_max / 2, slot_max)
     }
     opp_wish_turns_new = -1
@@ -1957,7 +1980,9 @@ pub fn apply_eot(
     my_status,
     opp_status,
     my_must_recharge: state.my_must_recharge.copy(),
+    my_crit_boost: state.my_crit_boost.copy(),
     opp_must_recharge: state.opp_must_recharge.copy(),
+    opp_crit_boost: state.opp_crit_boost.copy(),
     my_item_consumed,
     opp_item_consumed,
     my_disguise_busted: state.my_disguise_busted.copy(),
@@ -2018,6 +2043,7 @@ pub fn apply_eot(
     my_traced: state.my_traced.copy(),
     opp_traced: state.opp_traced.copy(),
     turn: state.turn,
+    stat_herb_live: state.stat_herb_live,
   }
 }
 
@@ -2121,7 +2147,7 @@ pub fn apply_sand_damage_active(
 /// - すなあらし / ゆき / 天候なし: no extra residual (sand chip stays in
 ///   `apply_sand_damage_active`).
 ///
-/// `max_hp` is the same `effective_hp` denominator as the 1/4 Water absorb
+/// `max_hp` is the same `combatant_max_hp` denominator as the 1/4 Water absorb
 /// and sand chip. Integer division, no minimum of 1 (same as sand's
 /// `max_hp / 16`). A fainted holder is unchanged. The ability is the
 /// post-mega effective ability, matching sand. Showdown also fires this on
@@ -2189,10 +2215,9 @@ pub fn reset_toxic_counter_on_switch(
 /// - `max_hp / 3` は正の整数除算で切り捨て。最大 HP が 3 未満なら回復量 0。
 /// - 特性が「再生力」以外なら HP も乱数も触らない no-op。
 ///
-/// `max_hp` は payoff の HP プール上限（`pokemon.hp`。初期 HP・terminal ratio・
-/// きあいのタスキの満タン判定と同じ）。メガは HP を変えない。`effective_hp`
-/// （Lv50 実数値）は初期 HP より大きく、満タン交代でも回復して比率が 1 を
-/// 超えるため使わない。DP は mega 後実効特性、MC は書き戻し後の raw ability。
+/// `max_hp` は payoff の HP プール上限（`combatant_max_hp`。初期 HP・terminal ratio・
+/// きあいのタスキの満タン判定と同じ）。メガは HP を変えない。
+/// DP は mega 後実効特性、MC は書き戻し後の raw ability。
 pub fn apply_regenerator_on_switch_out(
   ability : String,
   hps : Array[Int],
@@ -2378,7 +2403,7 @@ pub fn apply_healing(
       //   Rain / Sand / Snow → harsh (= 1/4)
       //   None               → default (= 1/2)
       // Gen9 仕様。霧 / 強い晴れ / 強い雨 / 乱気流は本 PR ではモデル外
-      // (Champions M-C は通常 4 天候 + 無天候のみ)。
+      // (Champions M-D は通常 4 天候 + 無天候のみ)。
       let (n, d) = match weather {
         @model.Weather::Sun => (sunny_n, sunny_d)
         @model.Weather::Rain | @model.Weather::Sand | @model.Weather::Snow =>

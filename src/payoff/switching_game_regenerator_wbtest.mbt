@@ -37,7 +37,7 @@ fn rg_combatant(
     mega_form,
     nature: None,
     stat_points: None,
-    actual_stats: None,
+    actual_stats: pool_hp_stats(pokemon.hp),
     ivs: None,
     gender: Gender::Unknown,
   }
@@ -78,7 +78,9 @@ fn rg_state(
     my_status: [@model.None, @model.None],
     opp_status: [@model.None, @model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     my_item_consumed: [false, false],
     opp_item_consumed: [false, false],
     my_disguise_busted: [false, false],
@@ -134,6 +136,7 @@ fn rg_state(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 

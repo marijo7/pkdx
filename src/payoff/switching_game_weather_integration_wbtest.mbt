@@ -33,10 +33,10 @@ fn b4_state_from_weather(
   let my_hps = Array::make(my_team.length(), 0)
   let opp_hps = Array::make(opp_team.length(), 0)
   for i in 0..<my_team.length() {
-    my_hps[i] = my_team[i].pokemon.hp
+    my_hps[i] = combatant_max_hp(my_team[i])
   }
   for i in 0..<opp_team.length() {
-    opp_hps[i] = opp_team[i].pokemon.hp
+    opp_hps[i] = combatant_max_hp(opp_team[i])
   }
   {
     my_active: 0,
@@ -52,7 +52,9 @@ fn b4_state_from_weather(
     my_status: zero_status(my_team.length()),
     opp_status: zero_status(opp_team.length()),
     my_must_recharge: Array::make(my_team.length(), false),
+    my_crit_boost: Array::make(my_team.length(), 0),
     opp_must_recharge: Array::make(opp_team.length(), false),
+    opp_crit_boost: Array::make(opp_team.length(), 0),
     my_item_consumed: Array::make(my_team.length(), false),
     my_disguise_busted: Array::make(my_team.length(), false),
     opp_item_consumed: Array::make(opp_team.length(), false),
@@ -108,6 +110,7 @@ fn b4_state_from_weather(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 
@@ -120,13 +123,17 @@ test "switching_game: state.weather=Sun boosts a fire attacker's DP value vs Non
   // limited offensive output so the DP horizon (turn_limit) actually
   // explores multiple plies instead of bouncing off ±1 immediately.
   let fire_p = mk_pokemon("Fire", "ほのお", "", 120, 80, 80, 110, 80, 100)
-  let fire_atk = mk_combatant(fire_p, [
-    mk_move("かえんほうしゃ", "ほのお", @model.Special, 90),
-  ])
+  let fire_atk = with_pool_hp(
+    mk_combatant(fire_p, [
+      mk_move("かえんほうしゃ", "ほのお", @model.Special, 90),
+    ]),
+  )
   let dfn_p = mk_pokemon("Dfn", "ノーマル", "", 250, 80, 130, 80, 150, 70)
-  let dfn = mk_combatant(dfn_p, [
-    mk_move("たいあたり", "ノーマル", @model.Physical, 40),
-  ])
+  let dfn = with_pool_hp(
+    mk_combatant(dfn_p, [
+      mk_move("たいあたり", "ノーマル", @model.Physical, 40),
+    ]),
+  )
   let my_team = [fire_atk]
   let opp_team = [dfn]
   let turn_limit = 6

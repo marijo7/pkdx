@@ -6,8 +6,14 @@ pub fn apply_atk_ability_stat(
   weather : @model.Weather,
   field : @model.Field,
   atk_stat : Int,
+  status? : @model.StatusCondition = None,
 ) -> Int {
   match ability {
+    "こんじょう" =>
+      match (is_physical, status) {
+        (false, _) | (_, None) | (_, Drowsy(_)) => atk_stat
+        _ => atk_stat * 3 / 2
+      }
     "ちからもち" | "ヨガパワー" =>
       if is_physical {
         atk_stat * 2
@@ -115,12 +121,18 @@ pub fn apply_atk_ability_power(
   move_power : Int,
   weather : @model.Weather,
   force_contact? : Bool? = None,
+  physical_status? : @model.StatusCondition = None,
 ) -> Int {
   let is_contact = match force_contact {
     Some(v) => v
     None => is_contact_move(move_name)
   }
   match ability {
+    "どくぼうそう" =>
+      match physical_status {
+        Poison | BadPoison(_) => move_power * 2
+        _ => move_power
+      }
     "テクニシャン" =>
       if move_power <= 60 {
         move_power * 3 / 2
@@ -241,6 +253,13 @@ pub fn move_has_sheer_force_effect(mv : @model.Move) -> Bool {
   if mv.flinch_chance > 0 {
     return true
   }
+  // 相手への確定能力低下 (`stat_effects` の対象 1) も追加効果。ちからずく で剥がれて 1.3 倍が乗る
+  // (payoff の `opp_drop_secondary_gated` と同じ集合)。自分への変化 (対象 0) は入れない。
+  for eff in mv.stat_effects {
+    if eff.target == 1 {
+      return true
+    }
+  }
   // こんらんの追加効果 (みずのはどう等)。chance が 0 の技はここを通らず、下の
   // status 判定だけが従来どおりの真偽を返す。
   if mv.confusion_chance > 0 {
@@ -260,9 +279,10 @@ pub fn sheer_force_boost_applies(ability : String, mv : @model.Move) -> Bool {
 }
 
 ///|
-/// ダメージ技の追加効果 (`status_effect` と `flinch_chance`) を落とした写し。
+/// ダメージ技の追加効果 (`status_effect` と `flinch_chance` と `confusion_chance`) を落とした写し。
 /// ちからずく が剥がす集合と、HP が減らなかった命中で付かない集合は同じ。
-/// `stat_effects` は触らない。変化技では呼ばない (状態異常は直接効果)。
+/// `stat_effects` は触らない (相手への確定低下の剥離は payoff の `opp_drop_secondary_gated`)。
+/// 変化技では呼ばない (状態異常は直接効果)。
 pub fn clear_damaging_secondaries(mv : @model.Move) -> @model.Move {
   { ..mv, status_effect: None, flinch_chance: 0, confusion_chance: 0 }
 }

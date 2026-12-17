@@ -98,24 +98,92 @@ fn disguise_reduced_mean(
 }
 
 ///|
-/// Effective Lv50 max-HP realized from a combatant's base HP plus its
-/// `stat_system`. Payoff helpers that need a denominator for damage ratios
-/// (e.g. `pkdx nash graph` team-form fast path) go through here instead of
-/// reading `c.pokemon.hp` directly, which carries the base stat.
+/// Lv50 の最大 HP。HP プールの大きさ (初期 HP・HP 比の分母・満タン判定・
+/// 最大 HP の割合で決まる量) はすべてこれを使う。`c.pokemon.hp` は種族値。
 ///
-/// `actual_stats` が与えられていればユーザ指定の HP 実数値を優先する。
-/// そうでなければ stat_system のデフォルト (Champions: SP=32, Standard:
-/// EV252/IV31) で算出する。damage engine の def_hp_override と整合するため、
-/// ratio 計算で使う分母をここで揃えておく。
-fn effective_hp(c : Combatant) -> Int {
+/// ダメージ計算が防御側に使う HP と同じ数: `actual_stats` があればその H
+/// (`def_hp_override`)、無ければ防御側の既定 (無振り。Champions は SP0、
+/// Standard は IV31・EV0)。メガは HP を変えない (`effective_combatant` が保つ)。
+/// 種族値 0 以下 (欠けた入力・空きスロット) は 0 で、最初からひんし。
+pub fn combatant_max_hp(c : Combatant) -> Int {
   match c.actual_stats {
-    Some(arr) => arr[0]
-    None =>
+    Some(arr) if arr.length() > 0 && arr[0] > 0 => arr[0]
+    _ if c.pokemon.hp <= 0 => 0
+    _ =>
       match c.stat_system {
         @model.Champions =>
-          @damage.calc_stat_champions(c.pokemon.hp, is_hp=true)
-        @model.Standard => @damage.calc_stat(c.pokemon.hp, is_hp=true)
+          @damage.calc_def_stat_champions(c.pokemon.hp, is_hp=true)
+        @model.Standard => @damage.calc_def_stat(c.pokemon.hp, is_hp=true)
       }
+  }
+}
+
+///|
+/// 行動順に使う Lv50 の素早さ。ランク・スカーフ・まひ・天候の特性はこの数に
+/// 掛ける。`c.pokemon.spe` は種族値。
+///
+/// `actual_stats` の S があればそれ。無ければ種族値に `stat_points` の S
+/// (無ければ 0) と `nature` (無ければ無補正) を入れて計算する。どちらも
+/// 無ければ無振り・無補正で、Champions (SP0) も Standard (IV31・EV0) も
+/// 種族値 + 20。メガ後の S は `effective_combatant` が決める。
+/// 種族値 0 以下 (欠けた入力・空きスロット) は 0。
+pub fn combatant_speed(c : Combatant) -> Int {
+  match c.actual_stats {
+    Some(arr) if arr.length() > 5 && arr[5] > 0 => arr[5]
+    _ if c.pokemon.spe <= 0 => 0
+    _ => {
+      let pt = match c.stat_points {
+        Some(p) if p.length() == 6 => p[5]
+        _ => 0
+      }
+      let (num, den) = speed_nature_mult(c)
+      speed_stat(c, c.pokemon.spe, pt, num, den)
+    }
+  }
+}
+
+///|
+/// 種族値 `base` の S 実数値。Standard の IV は `ivs` の S (無ければ 31)。
+fn speed_stat(
+  c : Combatant,
+  base : Int,
+  pt : Int,
+  num : Int,
+  den : Int,
+) -> Int {
+  match c.stat_system {
+    @model.Champions => @damage.calc_other_champions(base, pt, num, den)
+    @model.Standard => {
+      let iv = match c.ivs {
+        Some(arr) if arr.length() == 6 => arr[5]
+        _ => 31
+      }
+      @damage.calc_other_full(base, iv, pt, num, den)
+    }
+  }
+}
+
+///|
+fn speed_nature_mult(c : Combatant) -> (Int, Int) {
+  match c.nature {
+    Some(n) => @model.nature_mult_int(n, @model.StatIndex::Spe)
+    None => (1, 1)
+  }
+}
+
+///|
+/// 実数値の式。Standard の IV は `ivs` (無ければ 31 揃い)。
+fn combatant_stat_model(c : Combatant) -> @damage.StatModel {
+  match c.stat_system {
+    @model.Champions => @damage.Champions
+    @model.Standard => {
+      let ivs : FixedArray[Int] = match c.ivs {
+        Some(arr) if arr.length() == 6 =>
+          [arr[0], arr[1], arr[2], arr[3], arr[4], arr[5]]
+        _ => [31, 31, 31, 31, 31, 31]
+      }
+      @damage.Standard(ivs~)
+    }
   }
 }
 
@@ -168,6 +236,7 @@ fn build_input_with_ranks(
   field? : @model.Field = @model.Field::None,
   protean_consumed? : Bool = false,
   wall? : @model.Wall = @model.Wall::NoWall,
+  critical? : Bool = false,
 ) -> @model.DamageCalcInput {
   let (atk_idx, def_idx) = attack_defense_stat_indices(mv)
   let atk_stat_override = match atk.actual_stats {
@@ -193,7 +262,7 @@ fn build_input_with_ranks(
     weather,
     field,
     tera_type: atk.tera_type,
-    critical: false,
+    critical,
     atk_nature: atk.nature,
     def_nature: dfn.nature,
     atk_stat_override,
@@ -222,5 +291,49 @@ fn build_input_with_ranks(
     // STAB を push する (出てきて最初の攻撃挙動 = CLI 既定と一致)。
     protean_consumed,
     incoming: None,
+  }
+}
+
+///|
+/// 方策（greedy の技選択・`pkdx nash` の期待ダメージ比）用の期待ダメージ
+/// （variant 加重平均、Double）。
+///
+/// 急所は `crit_key` を使う。呼び出し側は技・特性・道具から決まる静的な急所キー
+/// (`attack_crit_key(..., 0, false)`) だけを渡す。きあいだめ・ドラゴンエールの揮発と
+/// 防御側の毒は方策の評価では見ない（実ダメージ解決 `team_perform_attack` /
+/// DP の `apply_hit` は見る）。burn も方策側では見ないのと同じ扱い。
+///
+/// 急所なし（`crit_key < 0`）は従来どおり。ばけのかわ intact は
+/// `disguise_reduced_mean` の加重平均、それ以外は `avg_damage(r)`。急所ありは
+/// 急所表を `crit_mixed_outcomes` でヒットごとに混ぜた outcome の加重平均。
+fn policy_avg_damage(
+  r : @model.DamageCalcResult,
+  input : @model.DamageCalcInput,
+  crit_key : Int,
+  category : @model.MoveCategory,
+  def_disguise_intact : Bool,
+) -> Double {
+  if r.is_immune {
+    return 0.0
+  }
+  let p = crit_probability(crit_key)
+  if p > 0.0 {
+    let r_c = @damage.calc_damage({ ..input, critical: true })
+    let outs = crit_mixed_outcomes(r, r_c, p, category, false, def_disguise_intact)
+    let mut acc = 0.0
+    for i = 0; i < outs.length(); i = i + 1 {
+      acc = acc + outs[i].probability * outs[i].mean_damage.to_double()
+    }
+    acc
+  } else if def_disguise_intact {
+    let chip = r.defender_hp / 8
+    let mut acc = 0.0
+    for vi = 0; vi < r.variants.length(); vi = vi + 1 {
+      let v = r.variants[vi]
+      acc = acc + v.probability * disguise_reduced_mean(v, category, false, chip).to_double()
+    }
+    acc
+  } else {
+    avg_damage(r)
   }
 }

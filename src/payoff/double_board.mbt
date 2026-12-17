@@ -320,7 +320,7 @@ fn apply_board_residuals(
     let hps = [hp]
     let team = [mon]
     let megaed = [false]
-    let max_hp = mon.pokemon.hp
+    let max_hp = combatant_max_hp(mon)
     apply_sand_damage_active(0, hps, team, megaed, max_hp, state.weather)
     apply_dry_skin_weather_active(0, hps, team, megaed, max_hp, state.weather)
     board_ability_residual(hps, mon, max_hp, state.weather)
@@ -360,9 +360,13 @@ fn board_cached_hit(
   atk_burn : Bool,
   weather : @model.Weather,
   field : @model.Field,
+  atk_flash? : Int = 0,
+  crit? : Int = -1,
 ) -> DoubleCachedHit {
   let key : DoubleBoardKey = {
-    base: mean_cache_key(atk, def, mv, stage, burn_bit(atk_burn)),
+    base: mean_cache_key(
+      atk, def, mv, stage, burn_bit(atk_burn), atk_flash, crit,
+    ),
     weather: weather_code(weather),
     field: field_code(field),
   }
@@ -370,7 +374,7 @@ fn board_cached_hit(
     Some(v) => v
     None => {
       let v = double_hit_parts(
-        atk, def, mv, stage, atk_burn, weather~, field~,
+        atk, def, mv, stage, atk_burn, weather~, field~, crit~,
       )
       cache.board[key] = v
       v

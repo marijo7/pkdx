@@ -106,7 +106,9 @@ fn advf_state(my_hp : Int, opp_hp : Int) -> SwitchingGameState {
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -162,6 +164,7 @@ fn advf_state(my_hp : Int, opp_hp : Int) -> SwitchingGameState {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 

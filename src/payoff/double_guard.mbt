@@ -8,7 +8,7 @@
 /// キングシールド (`_588`): 攻撃を防ぐ。接触の攻撃低下とシールドフォルムは
 /// ダブルの状態にランクもフォルムも無いので掛けない。
 /// ニードルガード (`_596`): 技を防ぐ。接触で最大 HP の 1/8。分母はこの経路の
-/// `pokemon.hp`（場の HP と同じ値）。マジックガードは `spiky_chip`。
+/// `combatant_max_hp`（場の HP と同じ値）。マジックガードは `spiky_chip`。
 /// トーチカ (`_661`): 技を防ぐ。どくは状態異常なので掛けない。
 /// 連続成功率は「前に使った時の１／３」。失敗・不使用・交代で 0。
 /// 下限 1/729 は本文に無いのでシングルと同じ `stall_denominator`。
@@ -162,6 +162,10 @@ fn set_slot_squad(s : DoubleFieldHp, idx : Int, squad : Int) -> Unit {
     return
   }
   clear_volatile_on_leave(s, idx, s.pos[idx])
+  clear_flash_slot(s, idx)
+  clear_double_crit_slot(s, idx)
+  clear_bind_on_leave(s, idx, s.pos[idx])
+  clear_type_on_leave(s, idx)
   reset_status_on_switch_out(s, idx, s.pos[idx])
   s.pos[idx] = squad
   zero_slot_ranks(s, idx)
@@ -444,7 +448,7 @@ fn apply_spiky_chip(
   if shield != PROTECT_SPIKY || !protect_move_contacts(mv, atk.ability) {
     return
   }
-  let chip = spiky_chip(atk.ability, atk.pokemon.hp)
+  let chip = spiky_chip(atk.ability, combatant_max_hp(atk))
   if chip > 0 {
     let slot = live_slot(state, actor)
     set_hp(state, slot, hp_at(state, slot) - chip)
@@ -573,9 +577,12 @@ fn swap_allies(state : DoubleFieldHp, slot : @doubles.DoubleSlot) -> Bool {
   exchange_ints(state.sw_stall, i, j)
   exchange_ints(state.sw_held, i, j)
   exchange_ranks(state, i, j)
+  exchange_ints(state.crit, i, j)
   retarget_draw_index(state.follow, i, j)
   retarget_draw_index(state.rage, i, j)
   swap_volatile_slots(state, i, j)
+  swap_flash_slots(state, i, j)
+  swap_bind_and_type(state, i, j)
   true
 }
 

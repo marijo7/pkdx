@@ -8,7 +8,7 @@
 /// 本文が 4–5 と書く。
 ///
 /// ダメージは切り捨ての `max / 8`。1 未満は 0 (砂・どくと同じ。Showdown の
-/// 間接ダメージ下限 1 は使わない)。分母は `status_slip_max_hp` (バトルの HP)。
+/// 間接ダメージ下限 1 は使わない)。分母は `combatant_max_hp` (バトルの HP)。
 /// しめつけバンド (`ITEMINFO_SYN_544`) は付与した側の持ち物で 1/8 を 1/6 にする。
 /// 持続は延ばさない。ねばりのかぎづめもこうこうのしっぽも `itemname` に無い。
 ///
@@ -40,9 +40,8 @@ const BIND_TURNS_LONG : Int = 5
 /// `wazainfo_syn` が「相手をバインド状態にする。」と書く技。
 /// `waza.json` の `available = 1` かつ本文があるものだけ。
 /// からではさむは `available = 0` で `buf_ref` も本文も無い。
-/// マグマストーム / サンダープリズンは champout `55b49cd` で `available = 1`、
+/// マグマストーム / サンダープリズンは champout `c58cd0e` で `available = 1`、
 /// 本文は「相手をバインド状態にする。」（`WAZAINFO_SYN_463` / `_819`、`buf_ref` 45）。
-/// 効果の接続は別 PR。このリストには入れない。
 fn move_binds(name : String) -> Bool {
   name == "しめつける" ||
   name == "まきつく" ||
@@ -50,7 +49,9 @@ fn move_binds(name : String) -> Bool {
   name == "うずしお" ||
   name == "すなじごく" ||
   name == "まとわりつく" ||
-  name == "トラバサミ"
+  name == "トラバサミ" ||
+  name == "マグマストーム" ||
+  name == "サンダープリズン"
 }
 
 ///|

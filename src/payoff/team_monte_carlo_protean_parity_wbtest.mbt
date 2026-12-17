@@ -37,7 +37,7 @@ fn pl_cmb(
     mega_form: None,
     nature: None,
     stat_points: None,
-    actual_stats: None,
+    actual_stats: pool_hp_stats(pokemon.hp),
     ivs: None,
     gender: Gender::Unknown,
   }
@@ -54,10 +54,10 @@ fn pl_parity_state(
   let my_hps = Array::make(my_team.length(), 0)
   let opp_hps = Array::make(opp_team.length(), 0)
   for i in 0..<my_team.length() {
-    my_hps[i] = my_team[i].pokemon.hp
+    my_hps[i] = combatant_max_hp(my_team[i])
   }
   for i in 0..<opp_team.length() {
-    opp_hps[i] = opp_team[i].pokemon.hp
+    opp_hps[i] = combatant_max_hp(opp_team[i])
   }
   {
     my_active: 0,
@@ -73,7 +73,9 @@ fn pl_parity_state(
     my_status: zero_status(my_team.length()),
     opp_status: zero_status(opp_team.length()),
     my_must_recharge: Array::make(my_team.length(), false),
+    my_crit_boost: Array::make(my_team.length(), 0),
     opp_must_recharge: Array::make(opp_team.length(), false),
+    opp_crit_boost: Array::make(opp_team.length(), 0),
     my_item_consumed: Array::make(my_team.length(), false),
     my_disguise_busted: Array::make(my_team.length(), false),
     opp_item_consumed: Array::make(opp_team.length(), false),
@@ -129,6 +131,7 @@ fn pl_parity_state(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 
@@ -146,6 +149,7 @@ fn pl_parity_state(
 /// `|dp - mc| < 0.15` を assert。MC がロックを追わなければ own は ノーマル の
 /// まま中立で食らい続け、value が DP からずれて tol を超える。
 test "MC/DP value parity under Protean lock (offense STAB + defense type-chart)" {
+  crit_override(Some(false))
   let own_p = mk_pokemon(
     "ProteanMon", "ノーマル", "", 220, 110, 95, 110, 95, 100,
   )
@@ -170,6 +174,7 @@ test "MC/DP value parity under Protean lock (offense STAB + defense type-chart)"
   let mc_value = team_monte_carlo_value(own, opp, 64, 7777UL, turn_limit~)
   let diff = (dp_value - mc_value).abs()
   assert_true(diff < 0.15)
+  crit_override(None)
 }
 
 ///|

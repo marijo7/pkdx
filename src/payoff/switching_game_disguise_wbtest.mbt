@@ -157,7 +157,9 @@ fn sgd_state(
     my_status: [@model.None],
     opp_status: [@model.None],
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     opp_item_consumed: [false],
     my_disguise_busted: [false],
@@ -213,11 +215,12 @@ fn sgd_state(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 
 ///|
-/// (1) intact への単発物理: leaf の opp HP 減少 == chip (= effective_hp/8) のみ、
+/// (1) intact への単発物理: leaf の opp HP 減少 == chip (= combatant_max_hp/8) のみ、
 ///     leaf state の opp_disguise_busted[0] == true。
 test "disguise: intact single physical → chip only + busted flag set" {
   let mimikyu = sgd_mimikyu()
@@ -232,7 +235,7 @@ test "disguise: intact single physical → chip only + busted flag set" {
     [mimikyu],
     new_damage_cache(),
   )
-  let chip = effective_hp(mimikyu) / 8
+  let chip = combatant_max_hp(mimikyu) / 8
   assert_true(chip > 0)
   assert_eq(leaves.length(), 1)
   let (_, s) = leaves[0]
@@ -257,7 +260,7 @@ test "disguise: busted → full damage, no extra chip" {
     [mimikyu],
     new_damage_cache(),
   )
-  let chip = effective_hp(mimikyu) / 8
+  let chip = combatant_max_hp(mimikyu) / 8
   assert_eq(leaves.length(), 1)
   let (_, s) = leaves[0]
   let dealt = start_opp - s.opp_hps[0]
@@ -396,6 +399,7 @@ test "disguise: busted flag persists across switch round-trip" {
     opp_megaed: [false, false],
     opp_status: [@model.None, @model.None],
     opp_must_recharge: [false, false],
+    opp_crit_boost: [0, 0],
     opp_item_consumed: [false, false],
     opp_disguise_busted: [true, false],
     my_flinched: false,
@@ -458,7 +462,7 @@ test "disguise: recoil move blocked → no recoil, defender loses chip only" {
     [mimikyu],
     new_damage_cache(),
   )
-  let chip = effective_hp(mimikyu) / 8
+  let chip = combatant_max_hp(mimikyu) / 8
   assert_eq(leaves.length(), 1)
   let (_, s) = leaves[0]
   // 反動なし: attacker HP 不変。
@@ -530,7 +534,7 @@ test "disguise: L1 cache key separates intact vs busted" {
   )
   // intact はブロック + chip、busted はフルダメージ。別 key なので shadow しない。
   assert_true(mean_intact != mean_busted)
-  let chip = effective_hp(mimikyu) / 8
+  let chip = combatant_max_hp(mimikyu) / 8
   assert_eq(mean_intact, chip)
   assert_true(mean_busted > chip)
   // variants cache 側でも同様に分離される。
@@ -675,7 +679,7 @@ test "disguise: nonzero reflect chips intact Disguise (hits_count stays 1)" {
   let plain = compute_damage_variants(mc_user, sp_mimikyu, reflect_mv, 0, 0)
   assert_true(plain[0].mean_damage > 0)
   // intact では chip に置換され hits_count は 1 のまま (剥がれる)。
-  let chip = effective_hp(sp_mimikyu) / 8
+  let chip = combatant_max_hp(sp_mimikyu) / 8
   assert_eq(intact[0].mean_damage, chip)
   @debug.debug_inspect(intact[0].hits_count, content="1")
 }

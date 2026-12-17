@@ -14,13 +14,14 @@
 ///
 /// 1 体への順は、ダメージ、吸収、状態異常、対象が尽きたあと反動、
 /// 自分への変化回復、自滅。自滅は外したとき・守られたとき・タイプ無効でも
-/// 使用者を瀕死にする。しめりけが生きている場にいれば技自体を出さない
-/// （ダメージも自滅も無い）。
+/// 使用者を瀕死にする。しめりけが生きている場にいれば攻撃技の自滅（じばく・だいばくはつ）は
+/// 技自体を出さない（ダメージも自滅も無い）。変化技の自滅（おきみやげ）は しめりけ では止めない
+/// （Showdown の しめりけ は explosion / mindblown / mistyexplosion / selfdestruct、いずれも攻撃技）。
 /// いしあたま / マジックガードは割合反動だけを止める。`apply_recoil` 自体は
 /// 変えない（シングルの出力を変えない）。最大 HP 反動とわるあがきはここでは
 /// 扱わない。
 ///
-/// 回復の最大 HP は盤面と同じ `pokemon.hp`。天候は無いので天候依存回復は
+/// 回復の最大 HP は盤面と同じ `combatant_max_hp`。天候は無いので天候依存回復は
 /// `Weather::None`（既定の 1/2）。ねむるは `RestSleep` を 400+n でメモに残す。
 /// やどりぎのタネ・いたみわけ・ねがいごとは状態を増やさないので no-op のまま。
 
@@ -44,6 +45,19 @@ fn damp_blocks(state : DoubleFieldHp, my : Array[Combatant], opp : Array[Combata
 }
 
 ///|
+/// しめりけが生きている場で、この技を出さないか。しめりけは攻撃技の自滅 (じばく・だいばくはつ) だけを
+/// 止める。変化技の自滅 (おきみやげ) は止めない (Showdown: しめりけ は攻撃技の自爆 id だけを拒否する)。
+/// 既存データに変化技の self_ko は無いので、この条件の変更は攻撃技の出力を変えない。
+fn damp_stops_move(
+  mv : @model.Move,
+  state : DoubleFieldHp,
+  my : Array[Combatant],
+  opp : Array[Combatant],
+) -> Bool {
+  mv.self_ko && mv.category != @model.Status && damp_blocks(state, my, opp)
+}
+
+///|
 fn move_heals_self(mv : @model.Move) -> Bool {
   match mv.healing {
     Some(@model.FixedFraction(_, _)) => true
@@ -51,11 +65,6 @@ fn move_heals_self(mv : @model.Move) -> Bool {
     Some(@model.Rest) => true
     _ => false
   }
-}
-
-///|
-fn is_self_heal_status(mv : @model.Move) -> Bool {
-  mv.category == @model.Status && move_heals_self(mv)
 }
 
 ///|
@@ -93,10 +102,20 @@ fn frac_eq(an : Int, ad : Int, bn : Int, bd : Int) -> Bool {
 ///|
 /// 残す技が、落とす技より使用者の HP を悪くしない。
 /// 反動割合は残す側が同じか小さい。自滅は落とす側も自滅のときだけ。
-/// 吸収割合は残す側が同じか大きい。割合の比較だけなので、威力差で
-/// 実回復が逆転していても残す（落とす方向には倒さない）。
-fn self_hp_not_worse(keeper : @model.Move, dropped : @model.Move) -> Bool {
+/// 葉より前では自滅の有無が同じときだけ（自滅は次のターンの補充を早める）。
+/// 吸収割合は残す側が同じか大きい。ヘドロえきの相手がいれば同じときだけ。
+/// 割合の比較だけなので、威力差で実回復が逆転していても残す
+/// （落とす方向には倒さない）。
+fn self_hp_not_worse(
+  keeper : @model.Move,
+  dropped : @model.Move,
+  leaf? : Bool = true,
+  ooze? : Bool = false,
+) -> Bool {
   if keeper.self_ko && !dropped.self_ko {
+    return false
+  }
+  if !leaf && keeper.self_ko != dropped.self_ko {
     return false
   }
   let (kn, kd) = recoil_parts(keeper)
@@ -106,7 +125,11 @@ fn self_hp_not_worse(keeper : @model.Move, dropped : @model.Move) -> Bool {
   }
   let (kdrain_n, kdrain_d) = drain_parts(keeper)
   let (ddrains_n, ddrains_d) = drain_parts(dropped)
-  frac_le(ddrains_n, ddrains_d, kdrain_n, kdrain_d)
+  if ooze {
+    frac_eq(ddrains_n, ddrains_d, kdrain_n, kdrain_d)
+  } else {
+    frac_le(ddrains_n, ddrains_d, kdrain_n, kdrain_d)
+  }
 }
 
 ///|
@@ -143,7 +166,7 @@ fn write_user_healing(
       mv,
       0,
       hps,
-      mon.pokemon.hp,
+      combatant_max_hp(mon),
       @model.Weather::None,
       sts,
       mon.ability,
@@ -159,7 +182,7 @@ fn write_user_healing(
       mv,
       0,
       hps,
-      mon.pokemon.hp,
+      combatant_max_hp(mon),
       state.weather,
       sts,
       mon.ability,

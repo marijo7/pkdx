@@ -22,8 +22,9 @@
 ///|
 /// Immutable state of a `SwitchingGame`: which Pokemon is active on each
 /// side, HPs for all Pokemon, stat ranks of the current actives (clamped to
-/// `[-2, +2]` per the payoff-layer convention; まけんき / かちき holders use
-/// `[-6, +6]`, see `clamp_rank_for`; reset on switch), and turn
+/// `[-2, +2]` per the payoff-layer convention; holders listed in
+/// `ability_tracks_full_stages` use `[-6, +6]`, see `clamp_rank_for`; reset on
+/// switch), and turn
 /// counter. Used as a `HashMap` key for the memoized `value` recursion.
 ///
 /// `my_ranks` / `opp_ranks` have length 5: `[A, B, C, D, S]` (see
@@ -57,6 +58,11 @@ pub(all) struct SwitchingGameState {
   // Reset on switch (fresh entrant never starts recharging).
   my_must_recharge : Array[Bool]
   opp_must_recharge : Array[Bool]
+  // 急所の揮発ブースト (きあいだめ = 2)。スロット単位で、交代で出ていく側は 0 に戻す
+  // (volatile)。0 のときは急所ランクに寄与しない。`PKDX_NO_CRIT=1` では書かない。
+  // 長さ 0 は未追跡 (テスト fixture)。読みは境界チェックして 0 とみなす。
+  my_crit_boost : Array[Int]
+  opp_crit_boost : Array[Int]
   // P5 (#97): per-slot held-item consumption flag. Set to `true` once the
   // slot's held item triggers (resist berry weakness reduction, きあいのタスキ
   // KO survival, フィラのみ HP heal, しろいハーブ negative-stage reset — see
@@ -219,6 +225,9 @@ pub(all) struct SwitchingGameState {
   // 交代で出ていく slot と、そのターンにメガ進化した slot は "" に戻す。
   my_traced : Array[String]
   opp_traced : Array[String]
+  // 0 のときものまねハーブの前後比較をしない。しろいハーブの既存呼び出しは残す。
+  // 探索の開始で roster から一度だけ立て、完全リテラルは同じ値を渡す。
+  stat_herb_live : Int
 } derive(Debug, Eq, Hash)
 
 ///|
@@ -496,7 +505,7 @@ fn hp_ratio(hps : Array[Int], team : Array[Combatant]) -> Double {
   }
   let mut total = 0.0
   for i in 0..<n {
-    let max_hp = team[i].pokemon.hp
+    let max_hp = combatant_max_hp(team[i])
     if max_hp > 0 {
       let cur = if hps[i] > 0 { hps[i] } else { 0 }
       total += cur.to_double() / max_hp.to_double()
@@ -588,10 +597,13 @@ fn effective_combatant(
       }
       // mega 後は base が変化するため、pre-mega `actual_stats` はそのまま
       // 使えない。`stat_points` + `nature` が残っていれば post-mega base から
-      // 実数値を再計算する。残っていないときは engine 既定投資に落とす。
-      let post_mega_actual_stats = recompute_actual_stats_for_mega(
-        effective_pokemon, c,
-      )
+      // 実数値を再計算する。残っていないときは A〜D を engine 既定投資に落とし、
+      // H と S だけ `mega_carried_stats` が pre-mega から引き継ぐ。
+      let post_mega_actual_stats = match
+        recompute_actual_stats_for_mega(effective_pokemon, c) {
+        Some(arr) => Some(arr)
+        None => mega_carried_stats(effective_pokemon, c)
+      }
       {
         pokemon: effective_pokemon,
         moves: c.moves,
@@ -627,13 +639,13 @@ fn effective_combatant(
 ///|
 /// Recompute `actual_stats` for the post-mega Pokemon using the combatant's
 /// `stat_points` and `nature`. Returns `None` when either input is missing
-/// (the caller drops `actual_stats` so the engine falls back to its default
-/// investment for the post-mega form).
+/// (the caller keeps only the HP and Speed via `mega_carried_stats`, so the
+/// engine falls back to its default investment for the other post-mega stats).
 ///
-/// HP is not changed by mega evolution, so HP is taken from pre-mega
-/// `actual_stats` when available (preserves user spread even if `stat_points`
-/// HP differs from the "implied" recomputation). Other stats are always
-/// recomputed from the post-mega base to stay in sync with the post-mega form.
+/// HP is not changed by mega evolution, so HP is the pre-mega
+/// `combatant_max_hp` (pre-mega `actual_stats` H when present, otherwise the
+/// engine's defender default). Other stats are always recomputed from the
+/// post-mega base to stay in sync with the post-mega form.
 ///
 /// Standard format: `pre.ivs` が与えられていればユーザ指定の IV 配列を
 /// そのまま流し込み、欠損時のみ 31 揃い (完璧個体) を仮定する。0 Atk
@@ -653,15 +665,7 @@ fn recompute_actual_stats_for_mega(
     Some(n) => n
     None => return None
   }
-  let ivs : FixedArray[Int] = match pre.ivs {
-    Some(arr) if arr.length() == 6 =>
-      [arr[0], arr[1], arr[2], arr[3], arr[4], arr[5]]
-    _ => [31, 31, 31, 31, 31, 31]
-  }
-  let model : @damage.StatModel = match pre.stat_system {
-    @model.Champions => @damage.Champions
-    @model.Standard => @damage.Standard(ivs~)
-  }
+  let model = combatant_stat_model(pre)
   let bases : FixedArray[Int] = [
     post_mega.hp,
     post_mega.atk,
@@ -679,18 +683,78 @@ fn recompute_actual_stats_for_mega(
     Spe,
   ]
   let out : Array[Int] = Array::make(6, 0)
-  // HP: mega は HP を変えないので、pre-mega の actual_stats[0] が与えられて
-  // いればそちらを優先する (stat_points と actual_stats が独立に書かれたときに
-  // actual_stats 側を尊重する方針)。無ければ stat_points から再計算する。
-  out[0] = match pre.actual_stats {
-    Some(a) if a.length() == 6 => a[0]
-    _ => model.calc_hp(bases[0], sp[0])
-  }
+  // HP: mega は HP を変えない。pre-mega のダメージ計算と HP プールが使う
+  // 最大 HP をそのまま引き継ぐ。
+  out[0] = combatant_max_hp(pre)
   for i in 1..<6 {
     let (num, den) = @model.nature_mult_int(nature, stat_indices[i])
     out[i] = model.calc_other(i, bases[i], sp[i], num, den)
   }
   Some(out)
+}
+
+///|
+/// `stat_points` か `nature` が無く再計算できないメガ後の `actual_stats`。
+/// H は pre-mega の `actual_stats` の H、S は pre-mega の S をメガの種族値へ
+/// 移した数 (`mega_speed_from_actual`)。A〜D は 0 (engine の override なし =
+/// 既定投資)。H も S も無ければ `None` (既定 HP は種族値から同じ数になり、
+/// S は `combatant_speed` がメガの種族値と残った `stat_points` / `nature`
+/// から計算する)。
+fn mega_carried_stats(
+  post_mega : @model.Pokemon,
+  pre : Combatant,
+) -> Array[Int]? {
+  let (h, s) = match pre.actual_stats {
+    Some(a) => {
+      let h = if a.length() > 0 && a[0] > 0 { a[0] } else { 0 }
+      let s = if a.length() > 5 && a[5] > 0 {
+        mega_speed_from_actual(pre, a[5], post_mega.spe)
+      } else {
+        0
+      }
+      (h, s)
+    }
+    None => (0, 0)
+  }
+  if h > 0 || s > 0 {
+    Some([h, 0, 0, 0, 0, s])
+  } else {
+    None
+  }
+}
+
+///|
+/// pre-mega の S 実数値を、同じ振りのままメガの種族値へ移す。振り (SP / IV・EV)
+/// は性格補正の前に種族値へ足されるので、補正を外した数に種族値の差を足して
+/// 補正を掛け直す。性格が無いときは S と種族値で決める: 無補正で届く範囲
+/// (無振り〜最大振り) なら無補正、上なら 1.1、下なら 0.9。範囲が重なる S は
+/// 無補正として扱う。
+fn mega_speed_from_actual(
+  pre : Combatant,
+  pre_s : Int,
+  mega_base : Int,
+) -> Int {
+  let base = pre.pokemon.spe
+  let (num, den) = match pre.nature {
+    Some(_) => speed_nature_mult(pre)
+    None => {
+      let max_pt = combatant_stat_model(pre).limits().max_per_stat
+      if pre_s > speed_stat(pre, base, max_pt, 1, 1) {
+        (11, 10)
+      } else if pre_s < speed_stat(pre, base, 0, 1, 1) {
+        (9, 10)
+      } else {
+        (1, 1)
+      }
+    }
+  }
+  let raw = (pre_s * den + num - 1) / num
+  let s = (raw + mega_base - base) * num / den
+  if s > 0 {
+    s
+  } else {
+    0
+  }
 }
 
 ///|
@@ -732,7 +796,7 @@ fn outcomes_from_calc_result(
   // 呼ばれる (build_input_with_ranks) ため r.variants の total_damages は素の
   // 全ヒット合算値であり、初段減算 + chip 付与は payoff 層の transform で行う。
   // r.defender_hp は engine が def_hp_override 込みで解いた防御側最大HP
-  // (= effective_hp と一致) なので chip の SSoT として使う。
+  // (= combatant_max_hp と一致) なので chip の SSoT として使う。
   let chip = r.defender_hp / 8
   for i = 0; i < r.variants.length(); i = i + 1 {
     let v = r.variants[i]
@@ -832,6 +896,7 @@ fn compute_mean_damage(
   atk_flash_fire? : Bool = false,
   def_flash_fire? : Bool = false,
   wall? : @model.Wall = @model.Wall::NoWall,
+  crit_key? : Int = CRIT_KEY_NONE,
 ) -> Int {
   weighted_mean_floor(
     compute_damage_variants(
@@ -850,6 +915,7 @@ fn compute_mean_damage(
       atk_flash_fire~,
       def_flash_fire~,
       wall~,
+      crit_key~,
     ),
   )
 }
@@ -883,6 +949,7 @@ fn compute_damage_variants(
   atk_flash_fire? : Bool = false,
   def_flash_fire? : Bool = false,
   wall? : @model.Wall = @model.Wall::NoWall,
+  crit_key? : Int = CRIT_KEY_NONE,
 ) -> Array[@model.DamageOutcome] {
   // Status moves and zero-power moves never deal damage. Mirror the early
   // return in `mean_damage_cached` so the variants pipeline does not invent
@@ -916,7 +983,7 @@ fn compute_damage_variants(
         // ばけのかわ intact な defender へ反射ダメージが返るケースも初撃扱いで
         // ブロックされ chip のみになる。reflect は outcomes_from_calc_result を
         // 通らず単一 outcome を直接返すので、ここで chip 化する。chip は
-        // effective_hp(defender)/8 (engine の def_hp_override と整合、= 変数
+        // combatant_max_hp(defender)/8 (engine の def_hp_override と整合、= 変数
         // 経路の r.defender_hp/8 と同値)。
         //
         // ただし反射ダメージが 0 (相手のタイプ無効 / 候補技なし / 期待値が 0 に
@@ -927,7 +994,7 @@ fn compute_damage_variants(
         // skip する。reflect の immune 早期 return は hits_count=1 を返すため、
         // ここで明示的に hits_count=0 へ畳まないと 0 ダメージでも剥がれてしまう。
         if def_disguise_intact {
-          let chip = effective_hp(defender) / 8
+          let chip = combatant_max_hp(defender) / 8
           return reflected.map(fn(o) {
             if o.mean_damage > 0 {
               { ..o, mean_damage: chip }
@@ -944,23 +1011,107 @@ fn compute_damage_variants(
   // 未発動のもらいびの炎技は能力名を外してから engine に渡す。発動中は
   // `apply_atk_ability_power` の威力 3/2 (BTR_STATE の 1.5 倍) をそのまま使う。
   let atk_for_calc = attacker_for_flash_fire(attacker, mv, weather, atk_flash_fire)
-  let r = @damage.calc_damage(
-    build_input_with_ranks(
-      atk_for_calc,
-      defender,
-      mv,
-      atk_rank,
-      def_rank,
-      weather~,
-      field~,
-      protean_consumed~,
-      wall~,
-    ),
+  let base_input = build_input_with_ranks(
+    atk_for_calc,
+    defender,
+    mv,
+    atk_rank,
+    def_rank,
+    weather~,
+    field~,
+    protean_consumed~,
+    wall~,
   )
+  let p = crit_probability(crit_key)
+  if p <= 0.0 {
+    let r = @damage.calc_damage(base_input)
+    if r.is_immune {
+      return [{ probability: 1.0, mean_damage: 0, hits_count: 0, hit_steps: [] }]
+    }
+    return outcomes_from_calc_result(r, mv.category, atk_burn, def_disguise_intact~)
+  }
+  // 急所あり (`crit_key >= 0`)。急所率 1 のときは急所表だけで足りる。
+  // それ以外は通常表と急所表を、ヒットごとに混ぜる (`crit_mixed_outcomes`)。
+  if p >= 1.0 {
+    let r_c = @damage.calc_damage({ ..base_input, critical: true })
+    if r_c.is_immune {
+      return [{ probability: 1.0, mean_damage: 0, hits_count: 0, hit_steps: [] }]
+    }
+    return crit_mixed_outcomes(
+      r_c, r_c, 1.0, mv.category, atk_burn, def_disguise_intact,
+    )
+  }
+  let r = @damage.calc_damage(base_input)
   if r.is_immune {
     return [{ probability: 1.0, mean_damage: 0, hits_count: 0, hit_steps: [] }]
   }
-  outcomes_from_calc_result(r, mv.category, atk_burn, def_disguise_intact~)
+  let r_c = @damage.calc_damage({ ..base_input, critical: true })
+  crit_mixed_outcomes(r, r_c, p, mv.category, atk_burn, def_disguise_intact)
+}
+
+///|
+/// 16 ロールの平均（小数）。ヒットごとの平均を混ぜるための単位。
+fn roll_mean(rolls : FixedArray[Int]) -> Double {
+  let mut s = 0
+  for j = 0; j < rolls.length(); j = j + 1 {
+    s = s + rolls[j]
+  }
+  s.to_double() / 16.0
+}
+
+///|
+/// 急所を混ぜた variant 表。`r_n` は急所なし、`r_c` は急所あり（同じ入力で
+/// `critical = true`）。ヒット数と確率は `r_n` のものを使う（急所はヒット数を
+/// 変えない）。
+///
+/// 連続技は 1 発ごとに独立に急所判定する (Showdown は `getDamage` を発ごとに
+/// 呼ぶ)。よって variant のダメージ期待値は Σ_h [(1−p)·M^n_h + p·M^c_h]。
+/// `M` は 16 ロール平均。線形性より独立性は平均に効かない。
+///
+/// 物理やけばヒットごとの平均に ×1/2（急所と独立）。ばけのかわ intact なら
+/// 初段を 0 にして chip (= `r_n.defender_hp / 8`) を足す。chip は急所・やけど
+/// とも掛からない固定ダメージ。結果は variant ごとに floor する。
+fn crit_mixed_outcomes(
+  r_n : @model.DamageCalcResult,
+  r_c : @model.DamageCalcResult,
+  p : Double,
+  category : @model.MoveCategory,
+  atk_burn : Bool,
+  def_disguise_intact : Bool,
+) -> Array[@model.DamageOutcome] {
+  let chip = r_n.defender_hp / 8
+  let outcomes : Array[@model.DamageOutcome] = []
+  // `r_c` は `r_n` と同じ variant 順序・同じヒット数で返る (急所は確率と
+  // ヒット数を変えない)。`p >= 1` では `r_c` を両方に渡す。
+  for i = 0; i < r_n.variants.length(); i = i + 1 {
+    let vn = r_n.variants[i]
+    let vc = if i < r_c.variants.length() { r_c.variants[i] } else { vn }
+    let mut total = 0.0
+    for h = 0; h < vn.hits.length(); h = h + 1 {
+      if def_disguise_intact && h == 0 {
+        continue
+      }
+      let mn = roll_mean(vn.hits[h].damage_per_roll)
+      let mc = if h < vc.hits.length() {
+        roll_mean(vc.hits[h].damage_per_roll)
+      } else {
+        mn
+      }
+      let m = (1.0 - p) * mn + p * mc
+      let burned = atk_burn && category == @model.Physical
+      total = total + (if burned { m / 2.0 } else { m })
+    }
+    if def_disguise_intact {
+      total = total + chip.to_double()
+    }
+    outcomes.push({
+      probability: vn.probability,
+      mean_damage: total.to_int(),
+      hits_count: vn.hits_count,
+      hit_steps: vn.hits,
+    })
+  }
+  outcomes
 }
 
 ///|
@@ -985,8 +1136,8 @@ fn compute_damage_variants(
 /// `atk_rank` / `def_rank` for the test fixtures that pass rank 0 directly.
 ///
 /// MVP simplifications:
-///   - Speed ranks default to 0 (base speed comparison). Compute-time speed
-///     rank is not propagated through `compute_damage_variants` today.
+///   - Speed ranks default to 0 (`combatant_speed` comparison). Compute-time
+///     speed rank is not propagated through `compute_damage_variants` today.
 ///   - Status / burn of the opponent side is not propagated into Step 1.
 fn reflect_damage_outcomes(
   kind : @damage.ReflectKind,
@@ -1156,17 +1307,10 @@ fn compute_p_slow(
     // reflect at -5). Reflect fails.
     return 0.0
   }
-  // Equal priority → base speed comparison. Use base speed (or actual_stats
-  // speed if provided) at rank 0 since compute_damage_variants does not
-  // currently propagate per-side speed ranks.
-  let atk_spe = match attacker.actual_stats {
-    Some(stats) => stats[5]
-    None => attacker.pokemon.spe
-  }
-  let def_spe = match defender.actual_stats {
-    Some(stats) => stats[5]
-    None => defender.pokemon.spe
-  }
+  // Equal priority → Lv50 speed comparison at rank 0 since
+  // compute_damage_variants does not currently propagate per-side speed ranks.
+  let atk_spe = combatant_speed(attacker)
+  let def_spe = combatant_speed(defender)
   if atk_spe < def_spe {
     1.0
   } else if atk_spe > def_spe {
@@ -1202,6 +1346,7 @@ fn apply_damage_variants_fanout(
   attacker_team~ : Array[Combatant],
   defender_team~ : Array[Combatant],
   pre_dmg_defender_hp~ : Int,
+  extra_live? : Int = 0,
 ) -> Array[(Double, SwitchingGameState)] {
   // Phase 2-E (#91): outcomes are resolved by the caller via
   // `damage_variants_cached` so that the engine's variant table is
@@ -1244,7 +1389,7 @@ fn apply_damage_variants_fanout(
   // fanout 側では chip を差し引いた「技が実際に HP へ与えたダメージ」で recoil /
   // drain を計算し、初撃なら剥がれフラグを立てる。`state` は攻撃解決前の状態なので
   // intact 判定に使える。chip は engine の def_hp_override と整合する
-  // effective_hp/8 (= transform 側 r.defender_hp/8 と同値)。
+  // combatant_max_hp/8 (= transform 側 r.defender_hp/8 と同値)。
   let atk_megaed_arr = if attacker_is_me {
     state.my_megaed
   } else {
@@ -1266,7 +1411,7 @@ fn apply_damage_variants_fanout(
   let disguise_chip = if def_disguise_intact &&
     target_slot >= 0 &&
     target_slot < defender_team.length() {
-    effective_hp(defender_team[target_slot]) / 8
+    combatant_max_hp(defender_team[target_slot]) / 8
   } else {
     0
   }
@@ -1362,9 +1507,20 @@ fn apply_damage_variants_fanout(
     // self_ko / recharge / stat_effects compound on the variant-specific
     // damage rather than a single mean. State remains immutable; with_-
     // post_hit_effects produces a fresh copy with updated arrays.
+    // 相手への確定能力低下 (ダメージ技の追加効果): ちからずく / りんぷん / HP 減少なしで落とす。
+    // SSoT は `opp_drop_secondary_gated`。対象 1 の無い技は同じ `attacker_move` を返す。
+    let opp_drop_move = opp_drop_secondary_gated(
+      attacker_move,
+      actual_dmg,
+      atk_break_ability,
+      defender_ability_for_move(
+        atk_break_ability,
+        defender_team[target_slot].ability,
+      ),
+    )
     let state_v0 = with_post_hit_effects(
       state_dmg, attacker_is_me, attacker_slot, target_slot, attacker_team, defender_team,
-      attacker_move, dmg_for_effects,
+      opp_drop_move, dmg_for_effects,
     )
     // てっていこうせん の最大 HP 反動: 命中は実ダメージ (dmg_for_effects) > 0 のときだけ
     // 発動する (Showdown `totalDamage` が真のときのみ `applyRecoilDamage`)。
@@ -1392,7 +1548,7 @@ fn apply_damage_variants_fanout(
     } else {
       state_v
     }
-    let sub = compose_fanouts(state_thawed, [
+    let sub0 = compose_fanouts(state_thawed, [
       fn(s) {
         apply_item_pre_damage_proc_fanout(
           s,
@@ -1506,6 +1662,29 @@ fn apply_damage_variants_fanout(
         maybe_apply_bind_fanout(s, target_is_me, target_slot, attacker_move)
       },
     ])
+    let sub = if extra_live == 0 {
+      sub0
+    } else {
+      let extra : Array[(Double, SwitchingGameState)] = []
+      for leaf in sub0 {
+        let (p0, s0) = leaf
+        let more = maybe_apply_v130_fanout(
+          s0,
+          attacker_is_me,
+          attacker_slot,
+          target_slot,
+          attacker_team,
+          defender_team,
+          attacker_move,
+          dmg_for_effects,
+        )
+        for leaf2 in more {
+          let (p1, s1) = leaf2
+          extra.push((p0 * p1, s1))
+        }
+      }
+      extra
+    }
     for j = 0; j < sub.length(); j = j + 1 {
       let (p, s) = sub[j]
       leaves.push((outcome.probability * p, s))
@@ -1668,6 +1847,8 @@ fn with_post_hit_effects(
     atk_break_ability,
     defender_ability,
   )
+  let before_attacker = stage_snapshot(state.stat_herb_live, attacker_ranks)
+  let before_defender = stage_snapshot(state.stat_herb_live, defender_ranks)
   apply_stat_effects(
     attacker_ranks,
     defender_ranks,
@@ -1683,7 +1864,7 @@ fn with_post_hit_effects(
   // 整合: じばく + healing 等の組合せは現状ゲーム内で存在しないが、ある
   // 場合は self_ko 側 (= HP=0 への強制上書き) が後勝ち。recoil → heal →
   // self_ko の順は本段階以降の追加バリアントでも維持する。
-  let attacker_max = effective_hp(attacker_team[attacker_active])
+  let attacker_max = combatant_max_hp(attacker_team[attacker_active])
   // state.weather を渡して WeatherDependent (つきのひかり等) が動的に倍率を
   // 選択できるようにする。FixedFraction では参照されない。
   // Stage 7: attacker_status と attacker_ability を追加で渡す。Rest が
@@ -1772,7 +1953,7 @@ fn with_post_hit_effects(
     // にクランプする (asymmetric max への対応)。my_hps / opp_hps は本関数
     // 冒頭で copy-on-write 済みなので、ここで直接書き換えれば最終 state に
     // 反映される。defender_max は defender_team[defender_active] から
-    // effective_hp で取得し、attacker_max は外で計算済みの値を流用する。
+    // combatant_max_hp で取得し、attacker_max は外で計算済みの値を流用する。
     //
     // fainted defender (HP=0) への PainSplit は mainline では失敗扱いだが、
     // 本 PR では alive_actions が ひんし を action 候補から外すため通常の
@@ -1780,7 +1961,7 @@ fn with_post_hit_effects(
     // (= 失敗扱いではなく avg=attacker_cur/2 で素直に動く)。重複ガードは
     // 入れない (= alive_actions 側で担保)。
     Some(@model.PainSplit) => {
-      let defender_max = effective_hp(defender_team[defender_active])
+      let defender_max = combatant_max_hp(defender_team[defender_active])
       let attacker_cur = attacker_hps[attacker_active]
       let defender_cur = defender_hps[defender_active]
       let avg = (attacker_cur + defender_cur) / 2
@@ -1858,6 +2039,39 @@ fn with_post_hit_effects(
     opp_item_consumed
   } else {
     my_item_consumed
+  }
+  if state.stat_herb_live != 0 {
+    if attacker_is_me {
+      copy_rises_both(
+        before_attacker,
+        attacker_ranks,
+        attacker_team,
+        attacker_active,
+        attacker_hps,
+        attacker_item_consumed,
+        before_defender,
+        defender_ranks,
+        defender_team,
+        defender_active,
+        defender_hps,
+        defender_item_consumed,
+      )
+    } else {
+      copy_rises_both(
+        before_defender,
+        defender_ranks,
+        defender_team,
+        defender_active,
+        defender_hps,
+        defender_item_consumed,
+        before_attacker,
+        attacker_ranks,
+        attacker_team,
+        attacker_active,
+        attacker_hps,
+        attacker_item_consumed,
+      )
+    }
   }
   apply_held_item_stat_reset(
     attacker_team,
@@ -2370,15 +2584,16 @@ fn with_absorb_effects(
   // the move before `onTryHit`), so it gains no boost and no heal.
   let holder_alive = defender_slot < holder_hps.length() &&
     holder_hps[defender_slot] > 0
+  let before_holder = stage_snapshot(state.stat_herb_live, holder_ranks)
   if holder_alive && defender_slot < defender_team.length() {
     match ability_absorb_boost(holder_ability) {
       Some((stat, delta)) =>
-        holder_ranks[stat] = clamp_rank_for(holder_ability, holder_ranks[stat] + delta)
+        apply_self_stage_delta(holder_ranks, holder_ability, stat, delta)
       None => ()
     }
     let megaed = if holder_is_me { state.my_megaed } else { state.opp_megaed }
     let is_mega = defender_slot < megaed.length() && megaed[defender_slot]
-    let max_hp = effective_hp(
+    let max_hp = combatant_max_hp(
       effective_combatant(defender_team[defender_slot], is_mega),
     )
     holder_hps[defender_slot] = absorb_healed_hp(
@@ -2425,6 +2640,36 @@ fn with_absorb_effects(
       state.weather,
     )
   }
+  let mut my_item_consumed = state.my_item_consumed
+  let mut opp_item_consumed = state.opp_item_consumed
+  if state.stat_herb_live != 0 {
+    let deltas = positive_stage_deltas(before_holder, holder_ranks)
+    if deltas.length() > 0 {
+      my_item_consumed = state.my_item_consumed.copy()
+      opp_item_consumed = state.opp_item_consumed.copy()
+      let atk_ranks = if attacker_is_me { my_ranks } else { opp_ranks }
+      let atk_hps = if attacker_is_me { my_hps } else { opp_hps }
+      let atk_consumed = if attacker_is_me {
+        my_item_consumed
+      } else {
+        opp_item_consumed
+      }
+      let atk_ability = if attacker_slot >= 0 && attacker_slot < attacker_team.length() {
+        attacker_team[attacker_slot].ability
+      } else {
+        ""
+      }
+      let _ = try_mirror_copy(
+        attacker_team,
+        attacker_slot,
+        atk_hps,
+        atk_ranks,
+        atk_consumed,
+        atk_ability,
+        deltas,
+      )
+    }
+  }
   let absorbed = {
     ..state,
     my_ranks,
@@ -2435,6 +2680,8 @@ fn with_absorb_effects(
     opp_protean_locked,
     my_flash_fire,
     opp_flash_fire,
+    my_item_consumed,
+    opp_item_consumed,
   }
   // onTryHit null still MoveFails, so サンダーダイブ crashes. Other moves are
   // unchanged (`with_crash_damage` is identity when `is_crash_move` is false).
@@ -2570,11 +2817,7 @@ fn apply_stat_effects(
       continue
     }
     if eff.stat >= 0 && eff.stat < ranks.length() {
-      let delta = if ability_reverses_stat_changes(holder_ability) {
-        -eff.delta
-      } else {
-        eff.delta
-      }
+      let delta = self_stage_delta(holder_ability, eff.delta)
       if eff.target == 1 && delta < 0 {
         if !ability_blocks_opp_stat_drop(
           holder_ability,
@@ -2586,7 +2829,7 @@ fn apply_stat_effects(
           landed[eff.stat] = true
         }
       } else {
-        ranks[eff.stat] = clamp_rank_for(holder_ability, ranks[eff.stat] + delta)
+        apply_self_stage_delta(ranks, holder_ability, eff.stat, eff.delta)
       }
     }
   }

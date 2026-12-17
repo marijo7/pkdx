@@ -8,6 +8,7 @@
 - 戻り値は `[-1, +1]` (own 視点の Nash value)
 - Single 専用 (3 体選出)。Double は現時点で未対応
 - `damage_utils.mbt` は公開 API を持たず、`avg_damage` / `build_input_with_ranks` の内部ヘルパーのみ残存
+- 急所は期待値に混ぜる（シングル・ダブル。`PKDX_NO_CRIT=1` で全部 0% にして旧挙動を再現できる）。急所率は Showdown gen9 の `critMult` [24, 8, 2, 1] で、急所キー -1 / 0 / 1 / 2 / 3 は確率 0 / 1/24 / 1/8 / 1/2 / 1（`critical.mbt` の `crit_probability`）。急所ランクの入るもの（champout `wazainfo_syn.json` の本文と `available = 1`）: 技 +1 が 16 件（ゴッドバード・クラブハンマー・きりさく・クロスチョップ・ブレイズキック・エアカッター・リーフブレード・つじぎり・シャドークロー・サイコカッター・クロスポイズン・ストーンエッジ・ドリルライナー・ねらいうち・３ぼんのや・アクアカッター）、必ず急所 3 件（やまあらし・こおりのいぶき・トリックフラワー）、特性 きょううん +1 / スナイパー（急所時さらに 1.5 倍、計 2.25 倍）/ カブトアーマー・シェルアーマー（急所を防ぐ）/ ひとでなし（毒・もうどくの相手に必ず急所）、道具 ピントレンズ +1 / ながねぎ +2（カモネギ・ネギガナイト）、状態 きあいだめ（自分に +2）/ ドラゴンエール（ダブルで隣接の味方に +1、受け手がドラゴンタイプなら +2）。きあいだめとドラゴンエールは排他（受け手が既に付いていれば失敗、Showdown `focusenergy` / `dragoncheer`）。揮発は交代で出ていく側から消える。アリースイッチは急所ブーストを体と一緒に入れ替える（`swap_allies`）。ヒットごとに独立に急所判定し、各ヒットの 16 ロール平均を `p × 急所 + (1 − p) × 通常` で混ぜる（ヒット数の分岐は保つ）。DP は variant の整数平均、MC は攻撃ごとに急所を 1 回引く（p > 0 のときだけ乱数を消費。連続技は全発に共通の 1 回で、期待値は DP のヒット別混合と一致する）。急所の有無で MC の乱数列が変わるため、自動スクリーニング（`SwitchingGame` の `turn_limit ≥ 4`、`AUTO_SCREEN_TURN_LIMIT`）の保持集合は急所の有無で入れ替わり得る（回帰 B の rest_only・yawn_spore で確認。根の値は一致した）。KO の扱い: DP の KO 判定は既存どおり平均ダメージの閾値（急所も平均に混ざった後で判定する）。急所の KO 確率の混合（急所で KO / 通常で KO の重み付け）は MC（急所の抽選 → ロールの抽選）で出る。DP で急所を枝分けすると、急所率 > 0 の攻撃ごとに分岐が 2 倍になるため、平均混合にして分岐数を保った。急所は壁・負のランク（攻撃）・正のランク（防御）を外す（エンジン既存）。やけどは混ぜたあとも物理だけ半減。ばけのかわ intact は混ぜたあとに初段 0 + chip。入れないもの: いかりのつぼ（急所で攻撃 +6。急所の有無で状態が分岐し、平均混合では表せない）、するどいツメ・ラッキーパンチ（champout に無い）、あんこくきょうだ・すいりゅうれんだ・ばちばちアクセル・おまじない（available = 0 または champout に無い）、威力 1 の占位値の技（カウンター・ミラーコート・メタルバースト・ほうふく・ちきゅうなげ・ジャイロボール など champions.db の威力 1 の 24 技。可変威力・固定ダメージ・OHKO で、payoff は威力を解決しない。`crit_eligible_power` が威力 2 以上だけを通す）、混乱の自傷（急所なし）、方策の評価（greedy の技選択・`pkdx nash` の期待ダメージ比）は急所の静的要素（技・特性・道具）だけを見て、きあいだめ・ドラゴンエール・毒は見ない。キャッシュ: L1 の `DamageKey` / `DoubleMeanKey` は急所キーを持つ。L2 (sqlite) は従来どおり通常 16 ロール表だけを書き、急所表は書かない（ヒット別の平均が無いと混ぜられないため）。payoff の L2 キーは変えていない。ただし `pkdx damage --critical`（CLI）は同じ永続キャッシュを使い、スナイパーの急所補正（×1.5）で旧エントリの値が変わるため、`SCHEMA_VERSION` を 10 に上げて一括 invalidate した（`173dd16`）。DP のメモ化キーは急所ブーストを持つ（シングルは `SwitchingGameState` の Hash に含まれ、ダブルは `DoubleDpKey.cr`）。ブーストだけが違う状態を同じキーに載せると、きあいだめ後の値が前の状態に混ざる。
 
 ## SwitchingGame (TeamPayoffModel)
 
@@ -36,7 +37,7 @@ SwitchingGameState {
 } derive(Show, Eq, Hash)
 ```
 
-`HashMap[SwitchingGameState, Double]` (`StateCache`) に値を memoize。ランクは `[-2, +2]` にクランプして状態爆発を抑える（通常攻略で支配的な範囲を保ちつつ、±2 の飽和で `からをやぶる` 等の混合ランクアップを表現可能）。例外: まけんき / かちき の所持者のランクだけは実機どおり `[-6, +6]` で追跡する（`clamp_rank_for`、下記「まけんき / かちき」節）。ランクはダメージ計算（`atk_rank` / `def_rank` 経由で `(2+|r|)/2` / `2/(2+|r|)` の乗数）と先制順序（実効素早さ）に反映される。
+`HashMap[SwitchingGameState, Double]` (`StateCache`) に値を memoize。ランクは `[-2, +2]` にクランプして状態爆発を抑える（通常攻略で支配的な範囲を保ちつつ、±2 の飽和で `からをやぶる` 等の混合ランクアップを表現可能）。例外: まけんき / かちき と、ランクを上げる吸収特性（そうしょく / ひらいしん / よびみず / でんきエンジン）の所持者のランクだけは実機どおり `[-6, +6]` で追跡する（`ability_tracks_full_stages` → `clamp_rank_for`、下記「まけんき / かちき」節と「吸収特性」節）。ランクはダメージ計算（`atk_rank` / `def_rank` 経由で `(2+|r|)/2` / `2/(2+|r|)` の乗数）と先制順序（実効素早さ）に反映される。
 
 ### Action space
 
@@ -53,14 +54,17 @@ active 自身が HP=0 の場合は forced switch のみ。
 - **交代 vs 技**: 交代側 active 更新 / ランクリセット、技側は新しい active に damage (新しいランク=0 で計算)。技側の自己積み効果も適用
 - **技 vs 技**: 優先度→実効素早さ (`turn_order_sign`) で先攻決定して逐次解決
   - 優先度は `move.priority` を直接参照 (例: しんそく=+2, バレットパンチ=+1)
-  - 実効素早さは Spe ランク (`effective_speed(base, rank)`) を反映
+  - 実効素早さは Lv50 の素早さ (`combatant_speed`) に Spe ランク (`effective_speed(spe, rank)`)、未消費のこだわりスカーフ (1.5 倍)、まひ (1/2) の順に掛けた数。`spe` / `base_stats.s` は種族値で、そのままは比べない
+  - `combatant_speed`: `actual_stats` の S があればそれ。無ければ種族値に `stat_points` の S（無ければ 0）と `nature`（無ければ無補正）を入れて Lv50 の式で計算する（Standard の IV は `ivs`、無ければ 31）。どれも無ければ無振り・無補正で、Champions（SP0）も Standard（IV31・EV0）も種族値 + 20（ダメージ計算の防御側既定と同じ数）。種族値 0 以下は 0
+  - メガ後はメガの種族値の S に同じ振り。`stat_points` と `nature` があれば再計算する。どちらかが無く `actual_stats` の S があるときは、S から性格補正を外した数にメガの種族値との差を足して補正を掛け直す（振りは補正の前に種族値へ足されるので、性格が分かっていれば再計算と同じ数）。性格も無ければ S が無補正で届く範囲（無振り〜最大振り）なら無補正、上なら 1.1、下なら 0.9 とみなす。`actual_stats` の S も無ければメガの種族値から `combatant_speed` の既定で計算する
+  - 同じ素早さを MC (`turn_order_sign`)、ダブル (`double_actor_speed_at`)、ほろびのうたの終了順、トレースの登場順、カウンター系の後手確率 (`compute_p_slow`、ランク 0) が使う
   - 先攻 attack → defender HP 減算 → 先攻の積み技効果を反映 → KO 判定 → 後攻 alive なら attack / 積み効果
   - 先制 KO の場合、後攻の action は実行されない (リアル戦闘準拠)
   - 優先度・実効素早さが完全一致 (`turn_order_sign = 0`) のときは両者同時に damage を適用
 
 ### 積み技 (ランク補正)
 
-`move.stat_effects` が `[(stat_idx, delta), ...]` の形で載っている技 (DB の `move_meta` テーブルから populate) は、使用者のランクベクトルを `clamp_rank_for` (`[-2, +2]`。所持者がまけんき / かちき なら `[-6, +6]`) しながら更新する。`pkdx_patch/002_move_meta/data.json` に収録済みの主要な積み技: `つるぎのまい` (A+2), `りゅうのまい` (A+1/S+1), `めいそう` (C+1/D+1), `わるだくみ` (C+2), `てっぺき` (B+2), `ちょうのまい` (C+1/D+1/S+1), `からをやぶる` (A+2/C+2/S+2/B-1/D-1), `ロックカット` / `こうそくいどう` (S+2)。未登録名はデフォルトで効果なし — 追加は `data.json` に行を 1 つ足して `./setup.sh` を走らせれば反映される。
+`move.stat_effects` が `[(stat_idx, delta), ...]` の形で載っている技 (DB の `move_meta` テーブルから populate) は、使用者のランクベクトルを `clamp_rank_for` (`[-2, +2]`。所持者がまけんき / かちき / そうしょく / ひらいしん / よびみず / でんきエンジン なら `[-6, +6]`) しながら更新する。`pkdx_patch/002_move_meta/data.json` に収録済みの主要な積み技: `つるぎのまい` (A+2), `りゅうのまい` (A+1/S+1), `めいそう` (C+1/D+1), `わるだくみ` (C+2), `てっぺき` (B+2), `ちょうのまい` (C+1/D+1/S+1), `からをやぶる` (A+2/C+2/S+2/B-1/D-1), `ロックカット` / `こうそくいどう` (S+2)。未登録名はデフォルトで効果なし — 追加は `data.json` に行を 1 つ足して `./setup.sh` を走らせれば反映される。
 
 ### Terminal value
 
@@ -70,6 +74,7 @@ active 自身が HP=0 の場合は forced switch のみ。
 - opp 全滅 → `+1.0`
 - 両側生存 + turn ≥ turn_limit → `(my_ratio - opp_ratio) / 2 ∈ [-1, +1]` (clamp)
   - `hp_ratio = Σ (hp_i / max_hp_i) / N`
+  - `max_hp_i` と初期 HP は `combatant_max_hp`（Lv50 の最大 HP）。`actual_stats` があればその H、無ければダメージ計算の防御側既定と同じ無振りの HP（Champions は SP0、Standard は IV31・EV0）。`hp` / `base_stats.h` は種族値で、そのままは使わない（例: カバルドン 種族値 108 → 183）。メガシンカで変わらない
 
 ### 再帰式
 
@@ -90,7 +95,7 @@ value(state, ..., cache, stats):
 
 ### 計算量・推奨値
 
-実到達 state は damage が整数刻みで離散化されるため有限。ランク (`my_ranks` / `opp_ranks`) は `[-2, +2]` に丸めて状態空間を抑える（まけんき / かちき の所持者のみ `[-6, +6]`）。`ValueStats.cached_states` で memoize 済みの固有状態数を取得可能。
+実到達 state は damage が整数刻みで離散化されるため有限。ランク (`my_ranks` / `opp_ranks`) は `[-2, +2]` に丸めて状態空間を抑える（まけんき / かちき / そうしょく / ひらいしん / よびみず / でんきエンジン の所持者のみ `[-6, +6]`）。`ValueStats.cached_states` で memoize 済みの固有状態数を取得可能。
 
 **状態空間実測** (合成データ、各ポケモン 1 技):
 
@@ -114,15 +119,16 @@ value(state, ..., cache, stats):
 `value` 関数が `alpha`, `beta` の labeled args (デフォルト `-1.0`, `+1.0`) を受け取り、以下の node-level 枝刈りを行う:
 
 1. Matrix を 1 行ずつ埋めながら `row_min[i] = min_j A[i,j]` を計算し、`lower = max over filled rows of row_min[i]` を更新 (pure-maximin 下限)。
-2. `lower >= beta - 1e-12` が成立したら残りの行をスキップして `lower` を返す (β-cutoff)。Nash(A) ≥ lower ≥ β より呼び出し側の関心範囲を超える。
-3. 全 cell 埋めた後に `upper - lower ≤ SADDLE_TOL` なら saddle と判定し LP skip。
-4. 子再帰は常に `(-1.0, +1.0)` で呼ぶため子の返り値は exact → top-level 値は non-pruning reference とビット一致する (bit-exact regression 保証)。
+2. `lower >= beta - 1e-12` が成立したら残りの行をスキップして `lower` を返す (β-cutoff)。Nash(A) ≥ lower ≥ β より呼び出し側の関心範囲を超える。返すのは下限で、キャッシュしない。
+3. 全 cell 埋めた後に `upper = min_j max_i A[i,j]` (pure-minimax 上限) を計算し、`upper <= alpha + 1e-12` なら LP を解かず `upper` を返す (α-cutoff)。返すのは上限で、キャッシュしない。
+4. `upper - lower ≤ SADDLE_TOL` なら saddle と判定し LP skip。
+5. 子再帰は常に `(-1.0, +1.0)` で呼ぶ。値は `[-1, +1]` なので、この範囲で cutoff が起きるのは下限か上限が ±1 から 1e-12 以内のときだけ。子の返り値は exact か、cutoff 時でも誤差 1e-12 以内 → top-level 値は non-pruning reference とビット一致する (bit-exact regression 保証)。
 
 実測で turn_limit=3 の dominant team 比較で visited state 数が 15 → 3 (80% 削減)。top-level value は変わらないが中間 LP 回避で wall-clock が短縮する。
 
 ### 技メタ (`priority` / `stat_effects`)
 
-技の `priority` と自己ランク補正 (`stat_effects`) は `@model.Move` 構造体に載っていて、`pkdx moves` / `pkdx damage` のクエリ時に `local_waza` と `pkdx_patch/002_move_meta` の `move_meta` テーブルを LEFT JOIN して自動的に populate される (未登録技はデフォルト `priority=0` / `stat_effects=[]`)。
+技の `priority` と自己ランク補正 (`stat_effects`) は `@model.Move` 構造体に載っていて、`pkdx moves` / `pkdx damage` のクエリ時に `local_waza` と `pkdx_patch/002_move_meta` の `move_meta` テーブルを LEFT JOIN して自動的に populate される (未登録技はデフォルト `priority=0` / `stat_effects=[]`)。`--version champions` の `priority` は champions.db の `move.priority`（champout `masterdata/waza.json` の `priority`、`pkdx db init` → m010）を使い、NULL の行と列の無い古い champions.db だけ `move_meta` に戻る。
 
 ```moonbit
 // @model.Move (抜粋)
@@ -132,6 +138,10 @@ pub(all) struct Move {
 ```
 
 payoff 層 (`SwitchingGame` / `MonteCarloSim`) は再帰 / rollout 内で `move.priority` / `move.stat_effects` を直接参照するだけ。別キャッシュや lookup 関数は不要。
+
+**ダメージ技の確定能力変化 (m024)**: 本文に「N% chance」が無く 100% で付く能力変化を `stat_effects` に持つダメージ技は 28 件 (`pkdx_patch/024_move_meta_damage_stat`、champout `c58cd0e` の `WAZAINFO_SYN_*`)。対象 1 (相手) は追加効果 (Showdown `secondary`) なので、`opp_drop_secondary_gated` (`switching_game_effects.mbt`) が次の 3 つで落とす: (1) この命中で相手の HP が減らない (`hp_lost <= 0`)、(2) 攻撃側が ちからずく (`ability_strips_secondaries`)、(3) 受け手が りんぷん (`ability_blocks_secondary`、かたやぶりで見ない特性は `defender_ability_for_move`)。ちからずく の 1.3 倍は `move_has_sheer_force_effect` が同じ集合で見る。対象 0 (自分) は追加効果ではないので、ちからずく でも残る。変化技 (power = 0) の相手ダウンは りんぷん で止まらない。DP (シングル `with_post_hit_effects`)、MC (`team_apply_post_hit`)、ダブル (`apply_struck_stats`) の 3 経路が同じ関数を通る。ダブルの敵全体技 (こごえるかぜ / エレキネット / ワイドブレイカー / バークアウト、champions target 5) は当たった相手ごとに 1 回。スケイルショット は 2〜5 連続技だが、自分への変化は技 1 回につき 1 回 (DP は連続技の分布の枝ごとに 1 回、MC は命中後に 1 回)。こうそくスピン の素早さ +1 は名前で別に扱う (`hazard.mbt` の `move_has_self_stat` ガードで二重にならない)。未投入: 変化技のうち m025 で入れなかったもの (README の「ランク変化」行)、いっちょうあがり、とどめばり、命中・回避ランク。
+
+**変化技の確定能力変化 (m025)**: 本文に百分率が無く段階が固定の変化技 16 件を `pkdx_patch/025_move_meta_status_stat` で `stat_effects` に投入し、つぶらなひとみ に `priority` 1 (champions では技表 `move.priority` が先に使われ `COALESCE(m.priority, mm.priority, 0)` で、同じ値が入る。SV の `query_move` 経路では `mm.priority` で効く)、おきみやげ に `self_ko` を書く。変化技は追加効果ではないので、相手への低下・上昇 (対象 1) は命中して相手が生存すれば段階に入る（既存の遮断 `ability_blocks_opp_stat_drop` は従来どおり。ちからずく・りんぷんでは止まらない）。わたほうし は くさ の相手に不発（`status_move_fails_on_foe` の粉判定、名前で判定）。いばる / おだてる の混乱は m022 の `confusion_chance` で、マイペース の相手には付かないが上昇は残る (`pure_confusion_move_blocked`)。段階は通常の所持者で ±2 に飽和する (`clamp_rank`)。select は JSON の `stat_effects` を読み DB を読まないので、DB 行は `pkdx moves` の JSON を通じて効く。おきみやげ は champout の本文「使用すると ひんし」に従い、命中の有無に依らず使用者がひんしになる（参照の Showdown 〈版未確認〉は selfdestruct: ifHit で、命中しない場合の扱いは未確認）。しめりけ（ダブル）は攻撃技の自滅 (じばく・だいばくはつ) だけを止める（`damp_stops_move`、`double_self.mbt`）。テストの注意: MC の手選択は最大ダメージ技を選ぶ greedy なので、変化技を 1 手目に使ってから特殊技を使う列は MC で強制できない。うそなき・いとをはく の行動順と与ダメージの増加は DP の直接テストで見て、MC は いばる / おきみやげ の DP 一致で経路を確認する。
 
 スキル側は `pkdx moves` 出力 (priority / stat_effects / status_effect / flinch_chance / recoil_num・recoil_den / self_ko / recharge / heal_* / weather_set / field_set 込み) をそのまま `pkdx select` の stdin JSON に流し込めば DB 由来のメタが正しく伝わる。効果のキーは既定値 (状態異常なし / flinch 0 / 反動なし / false / 回復・天候・フィールド設定なし) のときは省略される。新技を追加するときは `pkdx_patch/002_move_meta/data.json` に行を追加するだけ — コード変更は不要 (状態異常・ひるみは m017–m019 の投入先に行を足す)。
 
@@ -149,7 +159,7 @@ DamageKey { my_attacker : Bool, atk_idx, def_idx, mv_idx, atk_rank, def_rank : I
 - **ValueStats** — state-value memo。`HashMap[SwitchingGameState, Double]` が保持する「state → Nash 値」の hit/miss を記録。
 - **DamageCache** — damage-table memo。`(side, atk_idx, def_idx, mv_idx, atk_rank, def_rank)` をキーに 16-roll 平均ダメージをキャッシュ。1 turn 内の `transition` からも、異なる state からの遷移からも再利用される。
 
-`switching_game_winrate` は両キャッシュを内部で作って捨てる。`switching_game_winrate_stats` は `(Double, ValueStats, DamageCache)` を返し、テスト / 診断でキャッシュ動作を black-box 観測可能。production で `DamageCache` のキー空間は `2 × N_atk × N_def × N_mv × 5 × 5` で上限されるため (ランクは `[-2, +2]` クランプ。まけんき / かちき の所持者のみ `[-6, +6]` で、その分キー空間はわずかに広がる)、state 数より圧倒的に小さく hit 比率は `misses ≪ hits` になる。
+`switching_game_winrate` は両キャッシュを内部で作って捨てる。`switching_game_winrate_stats` は `(Double, ValueStats, DamageCache)` を返し、テスト / 診断でキャッシュ動作を black-box 観測可能。production で `DamageCache` のキー空間は `2 × N_atk × N_def × N_mv × 5 × 5` で上限されるため (ランクは `[-2, +2]` クランプ。`ability_tracks_full_stages` が真の所持者 (まけんき / かちき / そうしょく / ひらいしん / よびみず / でんきエンジン) のみ `[-6, +6]` で、その分キー空間はわずかに広がる)、state 数より圧倒的に小さく hit 比率は `misses ≪ hits` になる。
 
 ### CLI 文字列
 
@@ -177,9 +187,11 @@ Team-level の 2 段階パイプライン。SwitchingGame DP (refine turn_limit 
 2. **Phase B — Nash-weighted pruning**: screening 行列に Nash 均衡を解き、相手の Nash 戦略下での期待値で各行/列をスコアリング。top-`ceil(n * keep_top_quantile)` 行/列だけ残す (昇順ソート)
    - `row_score[i] = Σ_j col_nash[j] × A[i,j]` (row 視点)
    - `col_score[j] = -Σ_i row_nash[i] × A[i,j]` (column 視点、符号反転)
+   - 均衡は選出結果と同じ `solve_with_fallback` で解く。simplex の解は `verify_simplex` で検算し、通らなければ修復 LP、fictitious play、MWU の順に替える。tol と iterations は入力の `nash_solver_config`
    - Nash support の選出はすべてゲーム値で同率首位になるため、`ceil(n * q) ≥ |Nash support|` であれば support が枝刈りされることは数学的に保証される
    - 旧方式 (mean-based) は「平均的に弱いが Nash support に入る specialist 選出」を落とすリスクがあったため廃止
 3. **Phase C — Refine**: 残存 sub-matrix `R[i', j'] = switching_game_winrate(..., DP_TURN_LIMIT)` で精密評価
+4. **出力**: Nash は残存 sub-matrix `R` で解く。`selections` / `opp_selections` / `row_strategy` / `col_strategy` は残した選出だけ。`exploitability` も `R` の上で測るので、落とした選出への逸脱は入らない
 
 ### Short-circuit
 
@@ -275,9 +287,11 @@ screening は **MC phase に 3,600 cells × N trials の rollout オーバヘッ
 
 既定を深さ 1 にした理由は #253〜#256 の 90×90（debug）。#256 後は範囲技の深さ 1 が 5.9 秒、単体技の深さ 1 が 21 秒。深さ 2 は範囲技で 133 秒、単体技は 1 行が 12 秒を超えるため外挿で約 29 分。通常の CLI は深さ 1 に収める。深い `double_dp` と `double_rollout` は明示したときだけ。
 
+`double_dp` の深さ 2 以上は、行列を作る前に 1 スロットずつ支配される行動と重複を落とす（`prune_slot_actions`）。深さ 1、`double_turn`、`double_rollout` は落とさない。モデルの 1 ターンで盤面を何も変えない行動（効果の無い変化技と、生きている相手全員に 0 ダメージで、自滅・守りの解除・設置と除去・解凍・ニードルガードとメロメロボディへの接触・ひらいしん / よびみず / もらいびも無い相手だけの技）は、メガ宣言の有無と優先度が同じ組ごとに 1 つだけ残す。天候・フィールド・テクスチャー・きあいだめ・ドラゴンエールなど効果のある変化技と、ダメージ 0 の自滅技は残す。最終ターンだけは、同じ組に自滅・反動・自分の能力低下が無く、相手の特性で効果が裏返らない相手だけのダメージ技があれば、効果の無い行動を落とす。相手だけに当たる技どうしは、優先度・命中・範囲・対象・メガ宣言が同じとき、相手ごとのダメージと、追加効果（状態異常・ひるみ・こんらん・能力変化・本文に百分率がある能力変化・バインド・設置と除去・解凍・接触・守りへの通り方・ひらいしん / よびみず / もらいび・失敗条件）を残す側が覆い、使用者 HP で悪くならないときだけ落とす。ダメージが厳密に勝るだけで落とすのは最終ターンだけ。味方も巻く技は完全な重複だけを落とす。前提は、相手に入るダメージと効果が多いほど使用者側に悪くないこと。まけんき・かちき・あまのじゃく・ミラーアーマー・ものまねハーブ・状態異常で得をする特性・からげんき・（最終ターンより前の）ふくつのこころで裏返るときは、効果が同じでなければ落とさない。ダメージは選んだ時点の盤面で測り、同じターンの相手のメガシンカ、ターン中の天候・ランク・状態の変化は見ない。HP で変わる威力と、ちからずくが本文に百分率がある能力変化の技に掛ける補正は掛けずに比べる。相手を先に倒したりひるませたりして相手の行動が消えることは、使用者側に悪くならないとみなす。
+
 ダブルの 3 モデルが入っている状態異常は やけど・どく・もうどく・まひ・ねむり・こおり・あくび。盤面の各ポケモン（squad）が持ち、DP のメモキーとロールアウトの盤面に入る。付与・無効・行動不能・ターン終了ダメージはシングルの `per_side_attempt` / `eot_slip_active` / `ability_blocks_status` / `status_move_fails_on_foe`。まひの行動不能は `PARALYZE_SKIP_RATE` 0.125（champout `help_syn.json`「１２．５％の確率で技が使えない。素早さが１／２になる。」）。素早さ半減はターン開始時の行動順に使う。ねむりは `Sleep(2)`、こおりは `Freeze(2)`。ターン終了は先発 4 体だけ。やけどは最大 HP/16、どくは /8、もうどくは `min(n+1, 15)/16` でカウンタを進める。交代で場を離れるともうどくのカウンタだけ 0。サイドチェンジでは戻さない。変化技は命中のあと `chance/100`（DB 経路は変化技の chance を 100 に正規化済み）。ダメージ技の追加効果はヒット数 variant を `1-(1-p)^hits` で平均した 1 回のベルヌーイで、範囲の対象ごとに独立。確率が 1 未満の追加効果は `double_dp` の残り 1 ターンだけ枝を分け、それより深いターンは付けない。`double_turn` とロールアウトは毎回扱う。盤面がミストなら地上の状態異常を止め、エレキなら地上のねむりとあくびを止める。はれのリーフガードは起点があるとき止まる。あくびは available = 1 で、`double_volatile.mbt` が状態コード 500+n として付ける。
 
-割合反動・自滅・吸収・自分への変化回復は 3 モデルとも `double_self.mbt`。量はシングルの `apply_recoil` / `apply_healing`（整数の切り捨て、1 以上なら最小 1）。Showdown の `Math.round` には合わせない。範囲の反動は対象ごとの実ダメージ（減った HP）を足して 1 回。Showdown `hitStepMoveHitLoop` が `move.totalDamage` を足したあと `applyRecoilDamage` を 1 回呼ぶ。champout の技説明は合計か対象ごとかを書かない。吸収は対象ごと。Showdown `spreadDamage`（gen>4）が対象のダメージで回復量を出してから `heal` する。ヘドロえき（`TOKUSEIINFO_SYN_064` "takes damage equal to the amount of HP it would have restored"）はその対象の分だけ反転する。順はダメージ、吸収、状態異常、対象が尽きたあと反動、自分への変化回復、自滅。自滅は外れ・まもる・タイプ無効でも使用者を瀕死にする。生きているしめりけ（`TOKUSEIINFO_SYN_006` "unable to use explosive moves"）が場にいれば技自体を出さない。いしあたま（`TOKUSEIINFO_SYN_069` "will not lose HP due to recoil damage from its moves"）とマジックガード（`TOKUSEIINFO_SYN_098` "takes damage only from attacks"）は割合反動だけをダブル側で止める。`apply_recoil` は変えない。自滅は止めない。マジックガードはヘドロえきを止めない（シングルと同じ）。天候が無いので天候依存回復は `Weather::None` の 1/2。ねむるは `RestSleep` を 400+n で残す。たべのこし（`ITEMINFO_SYN_234` "Restores 1/16 of the holder’s max HP"、unlock = 1）はターン終了に、状態異常ダメージの前へ最大 HP の 1/16 を足す。分母は盤面の `pokemon.hp`。反動・吸収・回復はダメージが決まったあと決定的なので、新しい確率の枝は増やさない。支配行動の刈り込みは反動割合・自滅・吸収割合を見て、反動が小さい技と自分を回復する変化技をダメージだけで落とさない。割合の比較なので、実回復が威力で逆転していても弱い吸収は残す。最大 HP 反動（てっていこうせん）、わるあがきの最大 HP 反動、やどりぎのタネ、いたみわけ、ねがいごとは入れない。
+割合反動・自滅・吸収・自分への変化回復は 3 モデルとも `double_self.mbt`。量はシングルの `apply_recoil` / `apply_healing`（整数の切り捨て、1 以上なら最小 1）。Showdown の `Math.round` には合わせない。範囲の反動は対象ごとの実ダメージ（減った HP）を足して 1 回。Showdown `hitStepMoveHitLoop` が `move.totalDamage` を足したあと `applyRecoilDamage` を 1 回呼ぶ。champout の技説明は合計か対象ごとかを書かない。吸収は対象ごと。Showdown `spreadDamage`（gen>4）が対象のダメージで回復量を出してから `heal` する。ヘドロえき（`TOKUSEIINFO_SYN_064` "takes damage equal to the amount of HP it would have restored"）はその対象の分だけ反転する。順はダメージ、吸収、状態異常、対象が尽きたあと反動、自分への変化回復、自滅。自滅は外れ・まもる・タイプ無効でも使用者を瀕死にする。生きているしめりけ（`TOKUSEIINFO_SYN_006` "unable to use explosive moves"）が場にいれば技自体を出さない。いしあたま（`TOKUSEIINFO_SYN_069` "will not lose HP due to recoil damage from its moves"）とマジックガード（`TOKUSEIINFO_SYN_098` "takes damage only from attacks"）は割合反動だけをダブル側で止める。`apply_recoil` は変えない。自滅は止めない。マジックガードはヘドロえきを止めない（シングルと同じ）。天候が無いので天候依存回復は `Weather::None` の 1/2。ねむるは `RestSleep` を 400+n で残す。たべのこし（`ITEMINFO_SYN_234` "Restores 1/16 of the holder’s max HP"、unlock = 1）はターン終了に、状態異常ダメージの前へ最大 HP の 1/16 を足す。分母はシングルと同じ `combatant_max_hp`。反動・吸収・回復はダメージが決まったあと決定的なので、新しい確率の枝は増やさない。支配行動の刈り込みは反動割合・自滅・吸収割合を見て、反動が小さい技と自分を回復する変化技をダメージだけで落とさない。割合の比較なので、実回復が威力で逆転していても弱い吸収は残す。最終ターンより前は自滅の有無が違う技どうしを比べない（自滅は次のターンの補充を早める）。ヘドロえきの相手がいるときは吸収の割合が同じ技どうしだけを比べる。最大 HP 反動（てっていこうせん）、わるあがきの最大 HP 反動、やどりぎのタネ、いたみわけ、ねがいごとは入れない。
 
 メガシンカは 3 モデルとも `double_mega.mbt`。宣言は技と同時（champout `50e7233` の `help_syn.json` `help_02_00` / `help_02_00_00` / `help_02_00_01`、`app_tutorial.json` の `btl_tut_02_win_context_02_p1_00`）。解決は交代のあと、設置・いかく・行動順の前。技が外れても、まひ・ねむりで動けなくても残る（Showdown の megaEvo とシングルの `turn_start_mega`）。ゲートは `mega_form = Some` で、ストーン名は見ない。1 チーム 1 体。すでにメガの個体と控えは宣言できない。進化は squad に残り、メモキーはサイドごとにビットを 1 整数へ詰める。種族値・タイプ・特性はシングルの `effective_combatant`。HP と体重はベースのまま（`MegaForm` に体重は無い）。いかくは登場時だけ（`TOKUSEIINFO_SYN_022`）で、メガでは撃たない。交代で入った相手のいかくは、残っている側のメガ後特性を見る。両スロットが同じターンにメガする組は段階 1 の展開と段階 3 の直積から除く。ロールアウトの ε 乱択だけ両方が宣言でき、メガ前の素早さが速い方だけ進化する（同速は左）。ε = 0 はメガ後の期待ダメージが厳密に高いときだけメガする。刈り込みはメガする行動としない行動を比べない。すでに進化している相手は、メガ後の種族値・タイプ・特性でダメージを比べる。ひでりなどの天候特性はメガでは撃たない。プライマルリバージョンとウルトラバーストはフォーム名に無い。
 
@@ -287,7 +301,7 @@ screening は **MC phase に 3,600 cells × N trials の rollout オーバヘッ
 
 こんらん・メロメロ・あくびは 3 モデルとも `double_volatile.mbt`。付与のゲートと自傷はシングルの `confusion_blocked` / `confusion_self_damage` / `confusion_awake_prefixes`、メロメロは `attract_blocked` / `resolve_gender`、あくびは `double_status_probability` と `eot_slip_active`。本文 `BTR_STATE_SYN_12_02` はこんらんを「１ー４ターンの間、１／３の確率で自分を攻撃する」と書く。内部の開始値は本文に無く、シングルと同じく 2, 3, 4, 5 を等分する。DP はその 4 分岐を作らず代表値 4 を置く（直後の自傷判定はどれでも同じ）。ロールアウトは 2..5 を一様に引く。自傷の 1/3 とメロメロの 1/2 は、付いている間はまひと同じく毎ターン枝を分ける。確率が 1 未満の付与（ダメージ技のこんらん、メロメロボディ）は最終ターンだけ枝を分ける。範囲は対象ごと。マイペース・りんぷん・ちからずく・粉（くさ / ぼうじん）はシングルと同じ。ぼうじんゴーグルとあかいいとは champions の items に無い。ミストフィールドは地上のこんらんを止め、エレキフィールドはこんらんを止めない。キーのみ / ラムのみはターン終了、状態異常ダメージの前にこんらんだけ解く。自傷はダブルの通常被弾と同じくタスキ / オボン / フィラを発動しない。交代でスロットのこんらんとメロメロは消え、メロメロを付けた体が場を離れるかひんしになると相手のフラグも消える。サイドチェンジはスロットのカウンタを入れ替える。あくびは着弾ターンの終了で `Drowsy(0)`、次の終了で `Sleep(2)`。既に状態異常なら付かない。ふみん / やるき / スイートベール / きよめのしお / フラワーベールはシングルの `ability_blocks_status`。交代で予告は消える。先発にも控えにも、こんらん付与・メロメロ・あくび・メロメロボディが無い入力は `vol_live = 0` で、この判定を足さない。カウンタはメモキーに入れる。
 
-ダブルの 3 モデルが入れないもの: 命中ランクと回避ランク、確率つきの能力変化（DB に chance が無い）、てんのめぐみ（tokusei に無い）、よびみずの引きつけ（シャリタツの特性。本文はあるが未接続）、接触による状態異常、ばけのかわ、最大 HP 反動、わるあがきの反動、やどりぎのタネ、いたみわけ、ねがいごと、キングシールドの接触による攻撃低下とフォルム、トーチカのどく、ゴーストダイブの溜め、しろいハーブ、スポットライト（available = 0。ブロッキング / スレッドトラップ / かえんのまもり / シャドーダイブ / トリックガードも available = 0）。よびみずはシャリタツの特性（本文はあるが引きつけは未接続）。いかくのこうげき −1、まもる系、てだすけ、ワイドガード、ファストガード、こらえる、サイドチェンジ、このゆびとまれ、いかりのこな、上の状態異常、割合反動、自滅、吸収、自分への変化回復、たべのこし、メガシンカ、ひらいしんの引きつけ（でんき単体を生存者へ寄せて無効にし特攻 +1。範囲は寄せない。メガ後。このゆびとまれが先。すじがねいりは無視。かたやぶりは通す。同速はスロット順）、設置（上。交代とひんし補充。先発には掛けない）、ひるみ（上）、stat_effects の能力変化（上）、天候とフィールド（起点の技か特性が先発か控えにあるときだけ。持続 5。あついいわ等の延長とノーてんきは入れない）は入っている。`pkdx damage --double` は範囲技の威力 0.75 倍だけで、この選出ではない。
+ダブルの 3 モデルが入れないもの: 命中ランクと回避ランク、いかりのつぼ（急所で攻撃 +6。急所の有無で状態が分岐する。上の共通仕様の急所は入る）、てんのめぐみ（tokusei に無い）、接触による状態異常、ばけのかわ、最大 HP 反動、わるあがきの反動、やどりぎのタネ、いたみわけ、ねがいごと、キングシールドの接触による攻撃低下とフォルム、トーチカのどく、2 ターン技の溜め（ゴーストダイブも含めて溜めずにそのターンに撃つ）、壁（リフレクター / ひかりのかべ / オーロラベール）、ほろびのうた、スポットライト（available = 0。ブロッキング / スレッドトラップ / かえんのまもり / シャドーダイブ / トリックガードも available = 0）。よびみずはひらいしんと同じ経路でみず単体を寄せ、無効にして特攻 +1（範囲は寄せない。`drain_live = 0` では判定しない）。もらいびはほのおを無効にしてスロットをもらいび状態にする（引き寄せない。特攻は上げない。状態中の自分のほのおだけ 1.5 倍。交代で消える。`flash_live = 0` では判定しない）。本文の百分率がある能力変化（A/B/C/D/S。命中と回避は除く。該当技が無い入力は枝を分けない）と、こうそくスピン / キラースピンの自分のバインド解除も入っている。いかくのこうげき −1、まもる系、てだすけ、ワイドガード、ファストガード、こらえる、サイドチェンジ、このゆびとまれ、いかりのこな、上の状態異常、割合反動、自滅、吸収、自分への変化回復、たべのこし、メガシンカ、ひらいしんの引きつけ（でんき単体を生存者へ寄せて無効にし特攻 +1。範囲は寄せない。メガ後。このゆびとまれが先。すじがねいりは無視。かたやぶりは通す。同速はスロット順）、設置（上。交代とひんし補充。先発には掛けない）、ひるみ（上）、stat_effects の能力変化（上）、天候とフィールド（起点の技か特性が先発か控えにあるときだけ。持続 5。あついいわ等の延長とノーてんきは入れない）は入っている。`pkdx damage --double` は範囲技の威力 0.75 倍だけで、この選出ではない。
 
 ### 実装の検証
 
@@ -385,15 +399,16 @@ Champions `tokuseiinfo_syn.json` (`champout` `50e7233`) で吸収経路に載せ
 |---|---|---|
 | そうしょく `TOKUSEIINFO_SYN_157` | くさ技で攻撃 +1 | 攻撃 +1 |
 | ひらいしん `TOKUSEIINFO_SYN_031` | でんき技を引きつけ、当たらず特攻 +1 | 特攻 +1。シングルなので引き寄せはしない |
+| よびみず `TOKUSEIINFO_SYN_114` | みず技を引きつけ、当たらず特攻 +1 | 特攻 +1。シングルは引き寄せない。ダブルは単体だけ寄せる |
 | でんきエンジン `TOKUSEIINFO_SYN_078` | でんき技が当たらず素早さ +1 | 素早さ +1 |
 | ちくでん `TOKUSEIINFO_SYN_010` | でんき技が当たらず最大 HP の 1/4 回復 | 1/4 回復 (`check_def_immunity` にも収録) |
 | ちょすい `TOKUSEIINFO_SYN_011` | みず技が当たらず最大 HP の 1/4 回復 | 1/4 回復 |
 | かんそうはだ `TOKUSEIINFO_SYN_087` | みず技で 1/4 回復。ほのおは 25% 増。雨で 1/8 回復、日照で 1/8 減少 | みずの 1/4。ほのおは威力段階の 1.25× 一度 (`get_def_type_resist`。最終 5120 は重ねない)。雨 / 日照の 1/8 は天候 residual（砂チップと同じ段、たべのこしの前） |
-| もらいび `TOKUSEIINFO_SYN_018` | ほのお技が当たらず、もらいび状態になる。`BTR_STATE_SYN_121_02` はほのお技の威力 1.5 倍 | 無効 + slot ごとの状態。状態中の炎技だけ威力 ×3/2。未発動の炎技は 1.5 倍しない。交代で解除 |
+| もらいび `TOKUSEIINFO_SYN_018` | ほのお技が当たらず、もらいび状態になる。`BTR_STATE_SYN_121_02` はほのお技の威力 1.5 倍 | 無効 + slot ごとの状態。状態中の炎技だけ威力 ×3/2。未発動の炎技は 1.5 倍しない。交代で解除。ダブルも同じ。引き寄せも特攻上昇も無い |
 
-よびみず は champout `55b49cd` でシャリタツの特性（`TOKUSEIINFO_SYN_114`: みずを寄せ、効かずに特攻 +1）。引きつけと特攻 +1 は未接続なので付けない。ダメージ計算の水無効 (`check_def_immunity`) だけが残る。変化技のみずは命中判定が残る。どしょく (じめんで 1/4) と うなぎのぼり は本文があるが、この変更の対象外。
+よびみずは上の表どおり、ひらいしんと同じ特攻 +1 を `apply_self_stage_delta` で書く。シングルは引き寄せない。ダブルは単体のみずを寄せる。どしょく (じめんで 1/4) と うなぎのぼり は本文があるが、この変更の対象外。
 
-かんそうはだのターン終了は `apply_dry_skin_weather_active`（DP `apply_eot` と MC Step 4.1 が同じ関数）。分母は水吸収・砂チップと同じ `effective_hp`。切り捨ての 1/8 で、1 未満は 0（砂の max/16 と同じ。Showdown の間接ダメージ下限 1 は使わない）。ひんしは不変。控えは動かない。判定は DP ではメガ後の実効特性、MC は書き戻し後の raw。大雨・大日照とばんのうがさはモデルに無い。出力が変わるのは、場にかんそうはだがいて雨か日照のターン終了を迎えるときと、かんそうはだがほのお技を受けるときだけ。
+かんそうはだのターン終了は `apply_dry_skin_weather_active`（DP `apply_eot` と MC Step 4.1 が同じ関数）。分母は水吸収・砂チップと同じ `combatant_max_hp`。切り捨ての 1/8 で、1 未満は 0（砂の max/16 と同じ。Showdown の間接ダメージ下限 1 は使わない）。ひんしは不変。控えは動かない。判定は DP ではメガ後の実効特性、MC は書き戻し後の raw。大雨・大日照とばんのうがさはモデルに無い。出力が変わるのは、場にかんそうはだがいて雨か日照のターン終了を迎えるときと、かんそうはだがほのお技を受けるときだけ。
 
 - **吸収される技**: 防御側の特性 (DP は mega 後の実効特性) が上表のどれかで、技の解決タイプ (`resolve_effective_move_type`、engine と同じ前段) が対応タイプ、かつ技が相手を狙う。ダメージ技と変化技の両方が対象 (Showdown の `onTryHit` は両方で走る)。生存時の回復は `min(現HP + floor(最大HP / 4), 最大HP)`。満タンでも吸収は起きる。ランクは +6 で頭打ちだが、吸収自体は起きる。
 - **吸収されない技** (`is_absorb_non_foe_target_move`、`src/damage/move_flags.mbt`): 自分・味方・フィールド・相手側に作用する技。くさ側は `is_grass_non_foe_target_move` (ねをはる / こうごうせい / せいちょう / コットンガード / ニードルガード / グラスフィールド / アロマセラピー / ジャングルヒール)。ほかは champout `waza.json` (`available=1`) の target 7 自分 (アクアリング / じゅうでん / でんじふゆう)、6 味方 (いのちのしずく / じばそうさ)、10 フィールド (あまごい / にほんばれ / エレキフィールド)、11 相手側 (まきびし)。`pokedex.db` には target 列がないため、同じ名前表で判定する。
@@ -401,8 +416,8 @@ Champions `tokuseiinfo_syn.json` (`champout` `50e7233`) で吸収経路に載せ
 - **Protean / Libero**: 吸収された技でもタイプ固定は記録する。Showdown は `PrepareHit` を `trySpreadMoveHit` の moveSteps (TryHit を含む) より前に実行する。
 - **命中**: 吸収は命中判定より前に起きる (Gen 9 の moveSteps は Invulnerability → TryHit → TypeImmunity → TryImmunity → Accuracy)。そのため命中率が低い状態技 (ねむりごな 75 等) でも外れ枝は無く、単一 leaf (確率 1.0) になる。
 - **メガしたターン**: `attempt_accuracy` は `turn_start_mega` がフラグを書く前に走る。判定は `effective_hit_pair` (このターンのメガ発動、または既にメガ済みの実効特性・タイプ。Protean ロックはメガ中は外す。技タイプは攻撃側のメガ後特性で `resolve_effective_move_type`)。そうしょく をメガで得るターンは命中 100 で A +1、失うターンはメガ前の吸収を使わず技の命中率で外れる。
-- **ランク範囲**: ランク上昇を持つ吸収特性 (そうしょく / ひらいしん / でんきエンジン) の所持者は ±6 で追跡する (`ability_tracks_full_stages` → `clamp_rank_for`)。通常特性の ±2 で丸めると、+1 の頭打ちが +2 になってしまう。回復だけの特性 (ちくでん / ちょすい / かんそうはだ) と もらいび は ±2 のまま。
-- **もらいび状態**: `SwitchingGameState.{my,opp}_flash_fire` と MC の `own_flash_fire` / `opp_flash_fire` (slot ごと。長さ 0 は未追跡で false)。炎技を吸収した生存中の所持者だけ true (`with_absorb_effects` / `team_apply_post_hit`)。ひんしには付けない。にほんばれなど相手を狙わない炎技は吸収しないので付けない。重ねがけはしない。交代で出ていく slot だけ false (Showdown の volatile。champout は継続ターン数を書かない)。メガでは消さない。実効特性がもらいびのままのときだけ威力が乗る。
+- **ランク範囲**: ランク上昇を持つ吸収特性 (そうしょく / ひらいしん / よびみず / でんきエンジン) の所持者は ±6 で追跡する (`ability_tracks_full_stages` → `clamp_rank_for`)。通常特性の ±2 で丸めると、+1 の頭打ちが +2 になってしまう。回復だけの特性 (ちくでん / ちょすい / かんそうはだ) と もらいび は ±2 のまま。
+- **もらいび状態**: `SwitchingGameState.{my,opp}_flash_fire` と MC の `own_flash_fire` / `opp_flash_fire` (slot ごと。長さ 0 は未追跡で false)。炎技を吸収した生存中の所持者だけ true (`with_absorb_effects` / `team_apply_post_hit`)。ひんしには付けない。にほんばれなど相手を狙わない炎技は吸収しないので付けない。重ねがけはしない。交代で出ていく slot だけ false (Showdown の volatile。champout は継続ターン数を書かない)。メガでは消さない。実効特性がもらいびのままのときだけ威力が乗る。ダブルは `DoubleFieldHp.flash` のスロットビット（`flash_live = 0` では能力名もタイプも見ない）。生存中の着弾で立ち、交代で消え、サイドチェンジでは体を追う。引き寄せも特攻 +1 も無い。ダメージ平均のキーは `atk_flash`、DP のメモは `ff`。
 - **威力**: `BTR_STATE_SYN_121_02` の 1.5 倍は `apply_atk_ability_power` の `move_power * 3 / 2`。状態が立っている攻撃のときだけ能力名をもらいびのまま engine に渡す。未発動で解決タイプがほのおのときは `attacker_for_flash_fire` が能力名を外す。炎以外、もらいび以外は同じ Combatant を返す。同じターンに相手の炎技を先に吸収すると、後攻の炎技から 1.5 倍。先に自分が撃った炎技は未発動のまま。こおりはダメージを受けたときだけ解ける (`help_syn` `help_11_04_01`)。吸収はダメージ 0 なのでこおりのまま状態だけ付く。
 - **キャッシュ**: L1 `DamageKey` は `atk_flash_fire` / `def_flash_fire` を持つ。防御側のビットは反射技の Step1 (反射元がもらいび状態) 用。L2 は能力名が鍵なので、未発動の炎技は空の能力名で書き、発動中は CLI と同じ「もらいび + 炎」のエントリを読む。`pkdx damage` は状態を持たないので、特性名もらいびの炎技は従来どおり常に 1.5 倍。
 - **出力が変わる入力**: 特性がもらいびで、解決タイプがほのおの技を撃つときだけ。吸収前は 1.5 倍が外れ、吸収後からその slot が交代するまで 1.5 倍。それ以外の入力はダメージも分岐の加算順も変えない。
@@ -415,7 +430,7 @@ Champions `tokuseiinfo_syn.json` (`champout` `50e7233`) で吸収経路に載せ
 
 Showdown の `hasCrashDamage` + `onMoveFail` (`data/moves.ts`): **技が命中しなかった leg で使用者が最大 HP の 1/2 を失う**。対象は `is_crash_move` (`src/damage/move_flags.mbt`) の名前表で、とびひざげり / かかとおとし / サンダーダイブ / とびげり (Past 専用、Champions の技プールには無い)。Mind Blown / Steel Beam は丸め (`Math.round`) と multihit の扱いが違い、pokedex.db にも champions.db にも無いので含めない。DB に crash 列は無い (`move_meta` は `recoil_*` / `self_ko` のみ)。
 
-- **消費量**: `max(1, floor(maxHP / 2))`。Showdown は `this.damage(source.baseMaxhp / 2, …)` を `spreadDamage` の `clampIntRange(_, 1)` に通す (`sim/battle.ts:2130`)。`clampIntRange` は `Math.floor` の後に下限 1 を掛ける (`lib/utils.ts:320-326`)。pkdx は `effective_hp` (実効最大 HP) を使う。Mind Blown / Steel Beam の `Math.round(maxhp / 2)` とは丸めが違う (対象外)。
+- **消費量**: `max(1, floor(maxHP / 2))`。Showdown は `this.damage(source.baseMaxhp / 2, …)` を `spreadDamage` の `clampIntRange(_, 1)` に通す (`sim/battle.ts:2130`)。`clampIntRange` は `Math.floor` の後に下限 1 を掛ける (`lib/utils.ts:320-326`)。pkdx は `combatant_max_hp` (最大 HP) を使う。Mind Blown / Steel Beam の `Math.round(maxhp / 2)` とは丸めが違う (対象外)。
 - **発生する leg**: (a) 外れ (命中判定の失敗。眠りの目覚め枝で技を使って外れた場合も含む: DP は `wake_outs` の `miss = true`、MC は `mc_resolve_attempt` の `missed`)、(b) タイプ / 特性で無効な leg (免疫 leg、`hits_count = 0`)、(c) 吸収 leg (`onTryHit` が null)。どれも Showdown では対象が空になり `trySpreadMoveHit` が false を返すので、`useMove` の `!moveResult` 分岐 (`battle-actions.ts:589-596`) で `MoveFail` (崩れ) が走る。ゴーストへの とびひざげり、じめんへの サンダーダイブ、ちくでん / ひらいしん / でんきエンジン への サンダーダイブ が該当する。吸収 leg では崩れと同時に回復またはランク上昇が起きる (DP は `with_absorb_effects` のあと `with_crash_damage`。MC は `res_immune` で `mc_apply_crash` してから `team_apply_post_hit` が回復する。ダメージ技の吸収は `check_def_immunity` で immune なので、MC は吸収側で二度崩さない)。
 - **発生しない leg**: 命中 (ダメージを与えた leg)、眠り / まひ / 反動による行動不能 (`per_side_attempt` の skip は `SideAttempt.miss = false`)、再使用 (`must_recharge`)。まもるで防がれた leg は崩れが起きる (`protect_blocked_state`)。
 - **マジックガード**: 消費 0。Showdown `magicguard.onDamage` は `effect.effectType !== 'Move'` で `false` を返す (`data/abilities.ts:2466-2477`)。崩れのエフェクトは `dex.conditions.get('High Jump Kick')` で作られる `Condition` (`effectType` 既定 `'Condition'`、`sim/dex-data.ts:126`) なので対象になる。`ability_blocks_crash_damage` が唯一の判定。ほかの `onDamage` は崩れを防がない: Sturdy / Disguise / Ice Face は `effectType === 'Move'` 限定、Rock Head は `recoil` 限定 (`abilities.ts:3908`)。
@@ -608,9 +623,9 @@ JP (`champout/rom-txt/jpn/help_syn.json:23848`): 「ねむり状態になって�
 - 天候による命中 (かみなり の雨 / 晴れ の命中 50%)、ミニマイズ、フィールド効果の追加効果 (たつまき 等) は未モデル。
 - 技由来でない状態異常 (ほのおのからだ 等の接触特性、とびだすハバネロ 等の接触持ち物) は `apply_contact_proc_fanout`。攻撃側の `ability_blocks_status` が付与を止める (本文は付与源を限定しない。MC に接触 proc は無い)。
 - 変化技 (`power = 0`) の状態異常の命中・確率は既存のまま。JSON 入力で `accuracy` と `status_effect.chance` の両方に値を入れると二重抽選になる (既存の入力契約。DB 経路は正規化済み)。
-- Champions に無い (参考): Serene Grace (てんのめぐみ 0 体)、Covert Cloak (かくれみの: items に無し)。
+- Champions に無い (参考): Serene Grace (てんのめぐみ 0 体。tokusei.json の 10 言語すべてで Index 32 が欠番、personal.json の特性 ID にも無い)、Covert Cloak (かくれみの: items に無し)。
 
-**ターン終了時の やけど / どく / もうどく** (`eot_slip_active`。分母は `status_slip_max_hp`):
+**ターン終了時の やけど / どく / もうどく** (`eot_slip_active`。分母は `combatant_max_hp`):
 
 Champions 本文 (`champout/rom-txt/usa/help_syn.json`):
 
@@ -621,7 +636,7 @@ Champions 本文 (`champout/rom-txt/usa/help_syn.json`):
 
 DP (`apply_eot` step 4) と MC (`team_rollout` step 4.4) は同じ関数を同じ分母で呼ぶ。
 
-- 分母はバトルの HP プール `pokemon.hp`。初期 HP、終端の HP 比、再生力と同じ。`effective_hp` はこの数を種族値とみなして Lv50 の投資込み HP を返す (`actual_stats` が無いとき)。プール 200 なら `effective_hp` は 307 で、やけどの chip は 19 になり本文の 12 より大きい。以前の DP / MC 差は式の違いではなく、この大きい chip が瀕死の閾値を跨ぐことだった。DP は 16 乱数の平均ダメージ、MC は 16 乱数の 1 つを引く。chip が閾値の近くまで HP を押し下げると、平均では倒れて MC の一部の乱数では残る (またはその逆) ので終端値が割れる。まひには終了ダメージが無く、差も出ていなかった。`actual_stats` の HP がプールと一致する入力では元から差が出ない。以前のノートが HP を書かずに残していた組 (特殊 威力 70、4 ターン): やけど 30% は DP -0.400 / MC -0.198、どく 30% は DP 0.020 / MC 0.142、まひ 30% は DP -0.839 / MC -0.835。
+- 分母はバトルの HP プール `combatant_max_hp`。初期 HP、終端の HP 比、再生力、砂・回復と同じ。以前は slip の分母がプールより大きく、DP / MC 差は式の違いではなく、その大きい chip が瀕死の閾値を跨ぐことだった。DP は 16 乱数の平均ダメージ、MC は 16 乱数の 1 つを引く。chip が閾値の近くまで HP を押し下げると、平均では倒れて MC の一部の乱数では残る (またはその逆) ので終端値が割れる。まひには終了ダメージが無く、差も出ていなかった。以前のノートが HP を書かずに残していた組 (特殊 威力 70、4 ターン): やけど 30% は DP -0.400 / MC -0.198、どく 30% は DP 0.020 / MC 0.142、まひ 30% は DP -0.839 / MC -0.835。
 - 切り捨ては整数除算。やけど `max/16`、どく `max/8`、もうどく `max * n / 16` (n は 1 から)。付与されたターンの終了から入る (行動の後)。もうどくのカウンタは付与時 0 で、最初の終了時に 1 になる。
 - n の上限は 15。本文は "and so on" で上限を書かない。上限が無いと DP の状態が無限になるので、Showdown の stage 上限 15 に合わせる。交代で 0 に戻す (本文の出直し)。
 - ダメージが残り HP 以上なら HP は 0。すでに HP が 0 以下なら追加ダメージは無く、もうどくのカウンタも進まない。本文は倒れる時点を書かない。Showdown はひんしのポケモンに residual を掛けない。
@@ -636,7 +651,7 @@ Showdown との差 (意図的):
 
 残る DP / MC 差 (サンプル誤差ではなく、16 乱数を分岐させない既知の近似。ひるみの節と同じ):
 
-終了ダメージの分母を直したあとも、ダメージ乱数の平均 (DP) と 1 つの乱数 (MC) が瀕死の閾値のどちら側にいるかで終端値が割れることがある。特殊 威力 70 の乱数は 55 から 66 で、4 発の平均は 240、最大は 264。HP 240 は状態異常が無くても平均だとちょうど瀕死になり、DP は 1、MC は約 0.31 になる。HP 260 の 30% やけどの差は、プール分母でも約 0.03 でしきい値を超える。HP 360 は、`effective_hp` 分母だと やけど約 0.08、どく約 0.04 でしきい値を超え、プール分母だとどちらも 0.02 未満になる。瀕死の境界で 0.02 を強制すると、DP を 16 通りに分岐させるか MC を平均に固定する再設計になる。どちらもしていない。テストは HP 360 の 30% やけど / どく と、乱数の無い変化技 100% (HP 160、4 ターンで やけど 0.125、どく 0.25、もうどく 0.3125。`effective_hp` 分母なら 0.2 / 0.4125 / 1.0) を使う。物理 威力 50 の相手に特殊 威力 50 の やけど 30% を撃つ既存 fixture は、分母の修正前から差が 0.02 未満だった。
+終了ダメージの分母を直したあとも、ダメージ乱数の平均 (DP) と 1 つの乱数 (MC) が瀕死の閾値のどちら側にいるかで終端値が割れることがある。特殊 威力 70 の乱数は 55 から 66 で、4 発の平均は 240、最大は 264。HP 240 は状態異常が無くても平均だとちょうど瀕死になり、DP は 1、MC は約 0.31 になる。HP 260 の 30% やけどの差は、プール分母でも約 0.03 でしきい値を超える。HP 360 は、プール分母で やけど・どくとも 0.02 未満になる。瀕死の境界で 0.02 を強制すると、DP を 16 通りに分岐させるか MC を平均に固定する再設計になる。どちらもしていない。テストは HP 360 の 30% やけど / どく と、乱数の無い変化技 100% (HP 160、4 ターンで やけど 0.125、どく 0.25、もうどく 0.3125) を使う。物理 威力 50 の相手に特殊 威力 50 の やけど 30% を撃つ既存 fixture は、分母の修正前から差が 0.02 未満だった。
 
 **参照テスト**: `src/payoff/switching_game_secstatus_wbtest.mbt` (付与の確率・免疫・ブロック・ちからずく / ばけのかわ の chip 経路 (まひ 100% / こおり 100%)・タイプ免疫と そうしょく の不発・解凍後の やけど・後攻の半減・りんぷん の e2e)、`src/payoff/team_monte_carlo_secstatus_parity_wbtest.mbt` (MC の分布・真理値表・ばけのかわ の chip・DP/MC parity と感度ガード)、`src/payoff/team_monte_carlo_status_slip_parity_wbtest.mbt` (終了ダメージの分母がプールであること、変化技 100% の厳密値、HP 360 の 30% やけど / どく parity)、`src/payoff/team_monte_carlo_freeze_parity_wbtest.mbt` (MC の ばけのかわ chip の こおり)、`src/migrate/m018_status_test.mbt` (投入の内容・既存行・冪等)、`src/db/status_effect_normalize_test.mbt` (DB 経路の正規化)。
 
@@ -694,7 +709,7 @@ Showdown との差 (意図的):
 - Showdown の `hasSheerForceBoost` (じゅうでん / オーダーアップ) は技側の特別フラグ。Champions 本文は技ごとの例外を述べない。pkdx にはそのフラグが無く、`status_effect` / `flinch_chance` / `confusion_chance` が無ければブーストしない。
 - 反動・ドレインは Showdown でも secondaries ではない。pkdx も掛けない。
 
-**キャッシュ**: 技名は同じでも select の JSON は追加効果を DB から埋めない。L2 キー (`CacheKeyInput.sheer_force_boost`, prefix `v7`) にゲート結果を入れ、追加効果なしの 1.0 倍が追加効果ありの 1.3 倍を再利用しない。`SCHEMA_VERSION` は 8。ちからずく 以外の技はゲートが常に偽なので、キー上は互いに従来どおり衝突しない (ダメージも変わらない)。
+**キャッシュ**: 技名は同じでも select の JSON は追加効果を DB から埋めない。L2 キー (`CacheKeyInput.sheer_force_boost`, prefix `v7`) にゲート結果を入れ、追加効果なしの 1.0 倍が追加効果ありの 1.3 倍を再利用しない。`SCHEMA_VERSION` は 10（現行値。8 → 9 は #276 のどくぼうそう・こんじょう、9 → 10 は急所のスナイパー補正。急所の節を参照）。ちからずく 以外の技はゲートが常に偽なので、キー上は互いに従来どおり衝突しない (ダメージも変わらない)。
 
 **参照テスト**: `src/damage/abilities_test.mbt` (5325 の条件、アナライズ、`calc_damage`)、`src/payoff/sheer_force_boost_wbtest.mbt` (剥がしと威力の一致、キャッシュキー、DP/MC parity)。
 
@@ -739,15 +754,16 @@ Showdown との差 (意図的):
 ### バインド (Bound, Champions 規則) — DP / MC
 
 - 本文: `BTR_STATE_SYN_54_02`。「４ー５ターンの間、ターン終わりに最大ＨＰの１／８のダメージ。交代ができない。」英語は "For 4–5 turns ... 1/8 of its max HP ... cannot be switched out of battle." 比率は書かない。4 と 5 を `0.5` / `0.5` で、4 を先に fanout する。Showdown `partiallytrapped` の `random(5, 7)` (5 か 6) は採らない。
-- 技: `wazainfo_syn` が「相手をバインド状態にする。」かつ `waza.json` の `available = 1`。しめつける (020) / まきつく (035) / ほのおのうず (083) / うずしお (250) / すなじごく (328) / まとわりつく (611) / トラバサミ (779)。名前で判定する (`move_binds`)。命中して相手が生き残ったときだけ付く。すでにバインドなら上書きしない。免疫 (`hits_count == 0`) は fanout に来ない。
-- 入れない: からではさむ (`available = 0`、`buf_ref` も本文も無い)。マグマストーム (463) / サンダープリズン (819) は `buf_ref` に 45 があるが `available = 0` で `WAZAINFO` 本文が無い。うずしおの水中 2 倍は水中状態が未モデル。こうそくスピン / キラースピンのバインド解除は未モデル。にげられない状態 (くろいまなざし等) と かげふみは別ステータス。
-- ダメージ: `status_slip_max_hp / 8` の切り捨て。1 未満は 0 (砂・どくと同じ。Showdown の下限 1 は使わない)。しめつけバンド (`ITEMINFO_SYN_544`) を付与した側が持っているときだけ `/ 6`。持続は延ばさない。ねばりのかぎづめもこうこうのしっぽも `itemname` に無い。
+- 技: `wazainfo_syn` が「相手をバインド状態にする。」かつ `waza.json` の `available = 1`。しめつける (020) / まきつく (035) / ほのおのうず (083) / うずしお (250) / すなじごく (328) / まとわりつく (611) / トラバサミ (779) / マグマストーム (463) / サンダープリズン (819)。名前で判定する (`move_binds`)。命中して相手が生き残ったときだけ付く。すでにバインドなら上書きしない。免疫 (`hits_count == 0`) は fanout に来ない。463 / 819 の本文は champout `c58cd0e` の `WAZAINFO_SYN_463` / `_819`（`buf_ref` 45）。
+- 入れない: からではさむ (`available = 0`、`buf_ref` も本文も無い)。うずしおの水中 2 倍は水中状態が未モデル。こうそくスピン / キラースピンのバインド解除は未モデル。にげられない状態 (くろいまなざし等) と かげふみは別ステータス。
+- ダメージ: `combatant_max_hp / 8` の切り捨て。1 未満は 0 (砂・どくと同じ。Showdown の下限 1 は使わない)。しめつけバンド (`ITEMINFO_SYN_544`) を付与した側が持っているときだけ `/ 6`。持続は延ばさない。ねばりのかぎづめもこうこうのしっぽも `itemname` に無い。
 - 順序: `apply_eot` の状態異常 slip の後、ねがいごとの前。自分側を先、相手側を後 (やどりぎと同じ固定順。素早さ順ではない)。自分側のダメージで付与元がひんしなら、相手側はダメージを入れずに解除する。どくが先にひんしにした場合もダメージを入れずカウンタを 0 にする。カウンタが両方 0 のターンは HP 配列を書かない。
 - 解除: どちらかが交代したとき、攻撃の前に両方 0。付与した側の HP が EOT 時点で 0 のときもダメージなしで 0。本文は解除を書かない。Showdown `onResidual` が source 不在 / HP 0 で volatile を消すのに合わせた。
 - 交代不可: `alive_actions` の `can_switch`。バインド 0 は既定 true で行動列は同じ。ひんしの強制交代は残す。きれいなぬけがら (`ITEMINFO_SYN_295`) と にげあし (`TOKUSEIINFO_SYN_050`) は「交代を邪魔する効果を無視して交代できる」。ゴーストはバインド本文に無い。`help_10_05_00` はにげられない状態だけ "Ghost-type Pokémon are unaffected"。Showdown `tryTrap` は partiallytrapped でもゴーストを捕えないので、交代だけ許可しダメージは入れる。判定はメガ後のタイプ・特性と Protean ロック。MC は書き戻し後の raw。
 - マジックガード (`TOKUSEIINFO_SYN_098`): ダメージ 0、カウンタは減る、交代不可は残る。DP はメガ後の特性、MC は raw。
 - 状態: `my_bind` / `opp_bind`。残りの EOT 回数。控えには残さない。MC は付与が成立したときだけ `rng.int(limit=2)` を 1 回引く。
-- 対象外: ダブルの付与元、こうそくスピン / キラースピン、みがわり、かげふみ、にげられない状態そのもの、水中状態。まもるはバインドを解除しない。バインドもまもるの行動を止めない (`protect.mbt`)。ダメージと交代不可は従来どおり。
+- ダブル: `double_bind.mbt`。技リストにバインド技が無い入力は `bind_live = 0` で付与・終了・交代判定に入らない。付与元は squad（自分 1–4、相手 5–8）。場を離れるか HP 0 で解除。深さ 2 以降は枝を分けず 4 ターン。交代不可は `BenchTo` だけを落とす。ゴースト / きれいなぬけがら / にげあしはシングルと同じ。
+- 対象外: こうそくスピン / キラースピン、みがわり、かげふみ、にげられない状態そのもの、水中状態。まもるはバインドを解除しない。バインドもまもるの行動を止めない (`protect.mbt`)。ダメージと交代不可は従来どおり。
 
 ### こだわりスカーフ (Choice Scarf) — DP / MC
 
@@ -813,8 +829,8 @@ Showdown との差 (意図的):
 
 - いたずらごころ: 変化技 (`category == Status`) なら +1。ダメージ技は +0。トリックルーム (-7) は -6。まもる (+4) は +5。
 - はやてのつばさ: 技タイプが `ひこう` かつ満タンなら +1。ダメージ技も変化技 (はねやすめ) も本文は「ひこうタイプの技」。
-- 満タンは戦闘状態の HP がスロット初期値 `pokemon.hp` 以上 (`hp >= pokemon.hp` かつ `max_hp > 0`)。`effective_hp` (ダメ計の実数値) は初期 HP とスケールが違うので使わない。回復が状態上の最大を超えても満タン。`max_hp <= 0` は満タンにしない。省略した HP 引数の既定は 0 なので、既存呼び出しははやてのつばさが乗らない。
-- DP はメガ後の実効特性 (`effective_combatant`)。メガは `pokemon.hp` を変えない。MC は書き戻した種族の raw ability（メガ前は素の特性）。
+- 満タンは戦闘状態の HP が最大 HP (`combatant_max_hp`。スロット初期値) 以上 (`hp >= max_hp` かつ `max_hp > 0`)。回復が状態上の最大を超えても満タン。`max_hp <= 0` は満タンにしない。省略した HP 引数の既定は 0 なので、既存呼び出しははやてのつばさが乗らない。
+- DP はメガ後の実効特性 (`effective_combatant`)。メガは最大 HP を変えない。MC は書き戻した種族の raw ability（メガ前は素の特性）。
 
 **あく無効** (本文の第 2 文。Showdown からの追加ではない):
 
@@ -1000,7 +1016,7 @@ team-level MC (`team_monte_carlo.mbt`) も同一セマンティクスを実装�
   | まけんき / かちき | target A **-1** (`apply_opp_stat_drop`)。1 回の能力ダウンイベント (いかく 1 回) で実際に下がったときだけ 1 回反応 (`apply_opp_drop_reaction`): まけんき = 攻撃 **+2** / かちき = 特攻 **+2** (上限 +6) |
   | その他 | target A **-1** |
 
-- 全 write は `clamp_rank_for` を通る（所持者が まけんき / かちき なら `[-6, +6]`、それ以外は `[-2, +2]` に飽和）。相互いかく (両 lead / 相互交代) は entrant を入れ替えた 2 独立コールで解決する。
+- 全 write は `clamp_rank_for` を通る（所持者が まけんき / かちき / そうしょく / ひらいしん / よびみず / でんきエンジン なら `[-6, +6]`、それ以外は `[-2, +2]` に飽和）。相互いかく (両 lead / 相互交代) は entrant を入れ替えた 2 独立コールで解決する。
 
 ### あまのじゃく (Contrary) — DP
 
@@ -1037,15 +1053,26 @@ team-level MC (`team_monte_carlo.mbt`) も同一セマンティクスを実装�
 - **MC**: 同じ helper を技の効果 (6 leg)・登場 (lead / switch)・EOT の後に呼ぶ。メガを書き戻した直後にも呼ぶ（ランクが変わっていなければ no-op）。MC の単一 rollout と DP の値は、parity テストで感度ガード付きに確認する。
 - **吸収 / 免疫 leg**: DP は `with_absorb_effects` / `with_immune_effects` の単一 leaf で判定 (2) を通らず、MC は通る。観測できない: この leg は負のランクを作らず、負のランクを作る経路 (登場時いかく・`apply_stat_effects`) は直後に判定されるので、消費前の保持者に解除対象が残らない。
 - **未モデル**: なげつける で しろいハーブ を投げたときの効果 (使用者の負のランク解除と持ち物の消失、Showdown の `fling.effect`)。持ち物の移動 (トリック / ついばむ 等) による所持者の変化。
+- **ダブル**: `double_turn` / `double_dp` / `double_rollout` も同じ解除を行う。消費は `used_item`。誰も持っていなければ `herb_live` が 0 で、ランク書き込みの前後比較はしない。
+
+### ものまねハーブ (Mirror Herb, 持ち物) — シングル DP / MC とダブル
+
+champout の iteminfo: 「相手の能力が上がった時　自分も同じように能力が上がる。１度使うと　その対戦中は　無くなる。」味方の上昇をコピーする本文は別 (`SynchroPower`) なので、ダブルでも相手側だけをコピーする。
+
+- コピーするのは既存のランク処理のあとの正の差分。書き込みは `apply_self_stage_delta`（あまのじゃくと段階上限）。まけんきは再発火しない。
+- しろいハーブが負を 0 に戻す前に差分を取る。コピー同士は連鎖しない。
+- 消費後は持ち物なし。シングルは `my_item_consumed` / `opp_item_consumed`、ダブルは `used_item`。
+- 誰もしろいハーブもものまねハーブも持っていなければ、探索中のコピー判定はしない。
+- **未モデル**: なげつける、トリック等の持ち物移動、命中・回避ランク、たんじゅん、味方の上昇のコピー。
 
 ### ばけのかわ (Disguise, ミミッキュ専用) — DP
 
 - **状態**: `SwitchingGameState` に per-slot `my_disguise_busted : Array[Bool]` / `opp_disguise_busted : Array[Bool]` を追加 (`false` = 未消費 intact、`true` = 剥がれ済み busted)。HP / ランク等と同じく state の一部なので DP cache key に含まれ、intact / busted で別 state として memoize される。書き込みは `with_disguise_busted` が copy-on-write で行い、**交代でリセットしない** (1 戦闘 1 回)。
 - **cache key**: `DamageKey.def_disguise_intact : Bool` を追加。intact は初段ブロック + chip、busted はフルダメージで同一 matchup のダメージが変わるため、含めないと intact でキャッシュした reduced 値が busted lookup を shadow / alias する。**intact のときは L2 disk cache をバイパス** (disk には常に disguise 非考慮の素値のみを載せる契約。wire format が hit_steps を持たず busted 相手に誤読されるため)。
 - **damage transform**: engine は `disguise_active = false` 固定で呼ばれ (`build_input_with_ranks`)、`r.variants` の `total_damages` は素の全ヒット合算。初段減算 + chip 付与は payoff 層の `outcomes_from_calc_result` → `disguise_reduced_mean` (`damage_utils.mbt`) で行う。
-  - `chip = r.defender_hp / 8` (= `effective_hp(defender) / 8` 床)。`r.defender_hp` は engine が `def_hp_override` 込みで解いた防御側最大 HP なので chip の SSoT。
+  - `chip = r.defender_hp / 8` (= `combatant_max_hp(defender) / 8` 床)。`r.defender_hp` は engine が `def_hp_override` 込みで解いた防御側最大 HP なので chip の SSoT。
   - `disguise_reduced_mean` は初段の `damage_per_roll` 合算 `s0` を全合算 `s` から引き (`reduced = max(s - s0, 0)`)、`/16` → burn fold → `+ chip`。単発技は `s0 = s` なので `reduced = 0`、mean = chip。連続技は**初段のみブロック**し 2 発目以降は通す。
-  - reflect (反射) 経路も intact のとき同様に `effective_hp(defender) / 8` の chip 化 (engine の `def_hp_override` と整合)。
+  - reflect (反射) 経路も intact のとき同様に `combatant_max_hp(defender) / 8` の chip 化 (engine の `def_hp_override` と整合)。
 - **反動/ドレイン精度 (`dmg_for_effects` 分離)**: 反動・ドレイン回復は「実際に与えたダメージ」基準で計算する必要があるため、`dmg_for_effects = actual_dmg - disguise_chip` を別に持つ。ブロック時は mean = chip なので `dmg_for_effects = 0` → 反動なし・ドレイン回復なし。接触判定・追加効果 (状態異常 proc 等) は chip ヒットでも通常どおり発生する。
 - **bust フラグ書き込み条件**: intact かつ `power > 0` かつ `hits_count > 0` (実際に着弾したダメージ技ヒット) のときのみ被弾側 slot の busted を立てる。変化技・タイプ無効 (`is_immune`) では剥がれず chip も出さない。
 
@@ -1074,6 +1101,8 @@ team-level MC (`team_monte_carlo.mbt`) も同一セマンティクスを実装�
 - `held_item_stat_reset_wbtest.mbt` — しろいハーブ の判定 helper (負のランクを全て 0・正は残す / 消費済み・他の持ち物・ひんし・範囲外は no-op / 両側独立 / 消費済み所持者の itemless view)
 - `switching_game_white_herb_wbtest.mbt` — しろいハーブ の DP 判定点 (なきごえ・自己ダウン・まけんき / かちき の反応後・クリアボディ 不発・いかく (lead / 交代 / partial-act)・ミラーアーマー反射・消費の持続・技の後に後攻が解除後の B で受ける・EOT・メガ直後)
 - `team_monte_carlo_white_herb_parity_wbtest.mbt` — しろいハーブ の MC/DP parity (自己ダウン後の被弾 / 登場時いかく の lead)
+- `held_item_mirror_wbtest.mbt` — ものまねハーブ（正の差分だけ、あまのじゃくの反転、一度で消費、まけんきの正味、フラグ 0 ではコピーしない）
+- `double_herb_wbtest.mbt` — ダブルのしろいハーブ（インファイト・登場時いかく）とものまねハーブ（相手だけ、味方はコピーしない、あまのじゃく）
 - `switching_game_stat_drop_block_wbtest.mbt` — 相手ダウンの防御特性 (クリアボディ / しろいけむり / メタルプロテクト の全能力ブロック、かいりきバサミ の攻撃のみ、はとむね の防御のみ、フラワーベールは自分がくさのとき全能力、自己ダウン免除、不発のダウンは反応しない、いかく 専用特性 / ばんけん は通る、あまのじゃく は反転が先、そうしょく / ひらいしん の吸収上昇は反応しない、DP 配線 `with_post_hit_effects`、フラワーベールのメガ後タイプ)
 - `team_monte_carlo_stat_drop_block_parity_wbtest.mbt` — クリアボディ による相手ダウン技 (なきごえ) と はとむね による攻撃技の防御ダウンの MC/DP parity。フラワーベールはくさならなきごえといかくを防ぎ、フェアリーは plain と bit 一致
 - `switching_game_sap_sipper_wbtest.mbt` — そうしょく の吸収 (くさ攻撃 / 状態 / やどりぎのタネ / 相手素早さダウン / リーフストーム の自己ダウン不発 / 自分狙いのくさ技は非吸収 / グラスフィールド / くさ以外は通常 / A +6 頭打ち / ±6 積み上がり / Protean 固定 / 持ち主の技は非吸収 / 命中 100 の固定 / 1 ターン解決で単一 leaf)

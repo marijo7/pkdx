@@ -3,7 +3,7 @@
 /// simplex path; Stage 1b adds the fictitious_play fallback wired below.
 
 ///|
-test "primary simplex on rock-paper-scissors returns Simplex path + expl=0" {
+test "primary simplex on rock-paper-scissors returns Simplex path + measured expl" {
   let m = match
     @nash.FiniteMatrix::new([
       [0.0, -1.0, 1.0],
@@ -19,7 +19,9 @@ test "primary simplex on rock-paper-scissors returns Simplex path + expl=0" {
   let result = solve_with_fallback(m)
   inspect(result.solver_path, content="Simplex")
   inspect(result.value, content="0")
-  inspect(result.exploitability, content="0")
+  // Measured on the returned pair, not fixed at 0: non-negative and rounding-sized.
+  assert_true(result.exploitability >= 0.0)
+  assert_true(result.exploitability <= SIMPLEX_VERIFY_TOL)
   // RPS Nash equilibrium is uniform (1/3, 1/3, 1/3) on each side.
   let row = result.row_strategy.to_array()
   let col = result.col_strategy.to_array()
@@ -40,10 +42,15 @@ test "primary simplex on rock-paper-scissors returns Simplex path + expl=0" {
 /// reuse the same matrix here so that the regression guard is exactly the
 /// case the fallback chain must handle.
 fn load_degenerate_fixture_60x60() -> @nash.FiniteMatrix {
-  let raw = match
-    @db.read_file("tests/fixtures/nash_simplex_failure_60x60.json") {
+  load_matrix_fixture("tests/fixtures/nash_simplex_failure_60x60.json")
+}
+
+///|
+/// Load a rectangular matrix from a JSON array of arrays of numbers.
+fn load_matrix_fixture(path : String) -> @nash.FiniteMatrix {
+  let raw = match @db.read_file(path) {
     Some(s) => s
-    None => abort("missing tests/fixtures/nash_simplex_failure_60x60.json")
+    None => abort("missing " + path)
   }
   let parsed = try @json.parse(raw) catch {
     _ => abort("fixture JSON parse failed")
@@ -107,7 +114,8 @@ test "fixture baseline: solve_zero_sum raises SimplexFailure on degenerate 60x60
 test "all-fallback fail raises NashFallbackExhausted on pathological tol" {
   let m = load_degenerate_fixture_60x60()
   let pathological : NashSolverConfig = { tol: 1.0e-10, iterations: 100 }
-  try solve_with_fallback(m, config=pathological) catch {
+  // The repair certifies this matrix, so the chain is exercised directly.
+  try iterative_fallback(m, pathological, "simplex verification failed: test") catch {
     NashFallbackExhausted(simplex_err~, fp_expl~, mwu_expl~) => {
       // Observed exploitabilities from both iterative solvers must be at or
       // above the impossible tol — i.e. neither succeeded.
@@ -128,7 +136,7 @@ test "all-fallback fail raises NashFallbackExhausted on pathological tol" {
 /// when `@nash.exploitability` < `config.tol` (default 0.05 winrate units).
 test "fictitious_play fallback succeeds on degenerate 60x60 matrix" {
   let m = load_degenerate_fixture_60x60()
-  let result = solve_with_fallback(m)
+  let result = iterative_fallback(m, NashSolverConfig::default(), "test")
   inspect(result.solver_path, content="FictitiousPlay")
   // exploitability must be strictly below the default tolerance.
   assert_true(result.exploitability < 0.05)
@@ -202,6 +210,18 @@ fn inconsistent_noise_matrix_16() -> @nash.FiniteMatrix {
 }
 
 ///|
+/// The raw nash-mbt error text for `m`, which is the primary error the fallback
+/// chain receives from `solve_with_fallback`. Empty when the raw solve succeeds.
+fn raw_simplex_error(m : @nash.FiniteMatrix) -> String {
+  try {
+    let _ = @nash.solve_zero_sum(m)
+    ""
+  } catch {
+    err => err.to_string()
+  }
+}
+
+///|
 fn matrix_json(m : @nash.FiniteMatrix, extra : String) -> String {
   let mut s = "{\"matrix\":["
   for i in 0..<m.rows() {
@@ -235,11 +255,12 @@ fn assert_prob(xs : Array[Double], n : Int) -> Unit raise {
 test "scaled noise at O(1) still takes the simplex path" {
   // Same generator as the InconsistentGame fixture, without the 1e-10 scale.
   // Locks the claim that this pattern has an equilibrium simplex can return,
-  // and that a successful simplex is still reported as Simplex / expl 0.
+  // and that a verified simplex result reports its measured exploitability.
   let m = scaled_noise_matrix(16, 20, 1.0)
   let result = solve_with_fallback(m)
   inspect(result.solver_path, content="Simplex")
-  inspect(result.exploitability, content="0")
+  assert_true(result.exploitability >= 0.0)
+  assert_true(result.exploitability <= SIMPLEX_VERIFY_TOL)
   assert_true(!result.value.is_nan())
   assert_prob(result.row_strategy.to_array(), 16)
   assert_prob(result.col_strategy.to_array(), 16)
@@ -262,9 +283,34 @@ test "16x16 1e-10 noise: solve_zero_sum raises InconsistentGame col LP unbounded
 }
 
 ///|
-test "16x16 1e-10 noise: solve_with_fallback accepts fictitious play under tol" {
+/// The repair certifies the degenerate 60x60 game exactly, so the public entry
+/// point no longer reaches the iterative chain for it.
+test "solve_with_fallback certifies the degenerate 60x60 matrix by the repair" {
+  let m = load_degenerate_fixture_60x60()
+  let result = solve_with_fallback(m)
+  inspect(result.solver_path, content="Simplex")
+  assert_true(result.exploitability <= verify_tolerance(m))
+  assert_prob(result.row_strategy.to_array(), 60)
+  assert_prob(result.col_strategy.to_array(), 60)
+}
+
+///|
+/// The 1e-10 noise matrix is certified exactly by the repair (see
+/// nash_repair_wbtest.mbt). The iterative chain is checked on the same matrix
+/// below with the primary error taken from `solve_zero_sum`.
+test "16x16 1e-10 noise: solve_with_fallback certifies the exact repair" {
   let m = inconsistent_noise_matrix_16()
   let result = solve_with_fallback(m)
+  inspect(result.solver_path, content="Simplex")
+  assert_true(result.exploitability <= 1.0e-19)
+  assert_prob(result.row_strategy.to_array(), 16)
+  assert_prob(result.col_strategy.to_array(), 16)
+}
+
+///|
+test "16x16 1e-10 noise: the iterative chain accepts fictitious play under tol" {
+  let m = inconsistent_noise_matrix_16()
+  let result = iterative_fallback(m, NashSolverConfig::default(), raw_simplex_error(m))
   inspect(result.solver_path, content="FictitiousPlay")
   // Default tol is 0.05. Payoffs are O(1e-10), so a real equilibrium is far
   // below that; require a tight residual so a uniform guess cannot pass.
@@ -284,7 +330,7 @@ test "16x16 1e-10 noise: solve_with_fallback accepts fictitious play under tol" 
 test "16x16 1e-10 noise: tight tol raises NashFallbackExhausted" {
   let m = inconsistent_noise_matrix_16()
   let tight : NashSolverConfig = { tol: 1.0e-12, iterations: 100 }
-  try solve_with_fallback(m, config=tight) catch {
+  try iterative_fallback(m, tight, raw_simplex_error(m)) catch {
     NashFallbackExhausted(simplex_err~, fp_expl~, mwu_expl~) => {
       assert_true(simplex_err.contains("InconsistentGame"))
       assert_true(simplex_err.contains("col LP unbounded"))
@@ -298,7 +344,7 @@ test "16x16 1e-10 noise: tight tol raises NashFallbackExhausted" {
 }
 
 ///|
-test "nash solve path: 16x16 1e-10 noise falls back with expl < tol" {
+test "nash solve path: 16x16 1e-10 noise is certified by the repair" {
   let input = matrix_json(inconsistent_noise_matrix_16(), "")
   let out = run_nash_solve(input)
   let parsed = @json.parse(out) catch {
@@ -307,13 +353,13 @@ test "nash solve path: 16x16 1e-10 noise falls back with expl < tol" {
   match parsed {
     Object(obj) => {
       match obj.get("nash_solver") {
-        Some(String(s)) => assert_eq(s, "fictitious_play")
+        Some(String(s)) => assert_eq(s, "simplex")
         _ => fail("nash_solver missing")
       }
       match obj.get("exploitability") {
         Some(Number(expl, ..)) => {
           assert_true(expl < 0.05)
-          assert_true(expl < 1.0e-9)
+          assert_true(expl <= 1.0e-19)
         }
         _ => fail("exploitability missing")
       }
@@ -331,21 +377,14 @@ test "nash solve path: 16x16 1e-10 noise falls back with expl < tol" {
 }
 
 ///|
-test "nash solve path: 16x16 1e-10 noise tight tol raises NashFallbackExhausted" {
+test "nash solve path: 16x16 1e-10 noise with tight tol keeps the certified repair" {
+  // `tol` only governs the iterative chain; the repair result is not tested against it.
   let input = matrix_json(
     inconsistent_noise_matrix_16(),
     ",\"nash_solver_config\":{\"tol\":1e-12,\"iterations\":100}",
   )
-  try run_nash_solve(input) catch {
-    NashFallbackExhausted(simplex_err~, fp_expl~, mwu_expl~) => {
-      assert_true(simplex_err.contains("col LP unbounded"))
-      assert_true(fp_expl >= 1.0e-12)
-      assert_true(mwu_expl >= 1.0e-12)
-    }
-    _ => fail("expected NashFallbackExhausted, got a different NashCliError")
-  } noraise {
-    _ => fail("expected run_nash_solve to raise")
-  }
+  let out = run_nash_solve(input)
+  assert_true(out.contains("\"nash_solver\":\"simplex\""))
 }
 
 ///|
@@ -354,32 +393,23 @@ test "nash solve path: 16x16 1e-10 noise tight tol raises NashFallbackExhausted"
 /// teams, so the noisy matrix is injected here with an empty roster; the
 /// solver still runs on that matrix and the serialized `nash_solver` tag is
 /// the one `pkdx select` prints.
-test "select path: 16x16 1e-10 noise falls back with expl < tol" {
+test "select path: 16x16 1e-10 noise is certified by the repair" {
   let m = inconsistent_noise_matrix_16()
   let result = build_select_result(Single, [], [], m, None, None)
-  inspect(result.solver_path, content="FictitiousPlay")
-  assert_true(result.exploitability < 0.05)
-  assert_true(result.exploitability < 1.0e-9)
+  inspect(result.solver_path, content="Simplex")
+  assert_true(result.exploitability <= 1.0e-19)
   assert_prob(result.row_strategy, 16)
   assert_prob(result.col_strategy, 16)
   let json = serialize_select_result(result)
-  assert_true(json.contains("\"nash_solver\":\"fictitious_play\""))
+  assert_true(json.contains("\"nash_solver\":\"simplex\""))
 }
 
 ///|
-test "select path: 16x16 1e-10 noise tight tol raises NashFallbackExhausted" {
+test "select path: 16x16 1e-10 noise with tight tol keeps the certified repair" {
   let m = inconsistent_noise_matrix_16()
   let tight : NashSolverConfig = { tol: 1.0e-12, iterations: 100 }
-  try build_select_result(Single, [], [], m, None, None, nash_config=tight) catch {
-    NashFallbackExhausted(simplex_err~, fp_expl~, mwu_expl~) => {
-      assert_true(simplex_err.contains("col LP unbounded"))
-      assert_true(fp_expl >= 1.0e-12)
-      assert_true(mwu_expl >= 1.0e-12)
-    }
-    _ => fail("expected NashFallbackExhausted, got a different NashCliError")
-  } noraise {
-    _ => fail("expected build_select_result to raise")
-  }
+  let result = build_select_result(Single, [], [], m, None, None, nash_config=tight)
+  inspect(result.solver_path, content="Simplex")
 }
 
 ///|

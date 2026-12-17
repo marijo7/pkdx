@@ -427,8 +427,7 @@ test "eot_leftovers_heal: non-leftovers items are no-op" {
 ///|
 test "apply_eot: たべのこし heals before status slip" {
   // たべのこし 装備 + Burn。EOT 順は heal → burn slip。
-  // actual_stats の HP をプール (pokemon.hp = 100) に揃える。回復は
-  // effective_hp、やけど slip はプールで、どちらも 100/16 = 6。
+  // actual_stats で最大 HP を 100 にする。回復もやけど slip も 100/16 = 6。
   // pre 80 → 86 → 80。
   let poke = mk_test_pokemon("d", "ノーマル")
   let mut combatant = mk_test_combatant(poke)
@@ -523,7 +522,9 @@ fn mk_test_state(
     my_status: my_st,
     opp_status: opp_st,
     my_must_recharge: Array::make(team_size, false),
+    my_crit_boost: Array::make(team_size, 0),
     opp_must_recharge: Array::make(team_size, false),
+    opp_crit_boost: Array::make(team_size, 0),
     my_item_consumed: Array::make(team_size, false),
     my_disguise_busted: Array::make(team_size, false),
     opp_item_consumed: Array::make(team_size, false),
@@ -579,6 +580,7 @@ fn mk_test_state(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 
@@ -889,7 +891,9 @@ fn mk_same_turn_state(
     my_status: zero_status(1),
     opp_status: zero_status(1),
     my_must_recharge: [false],
+    my_crit_boost: [0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false],
     my_disguise_busted: [false],
     opp_item_consumed: [false],
@@ -945,6 +949,7 @@ fn mk_same_turn_state(
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
 }
 
@@ -955,6 +960,7 @@ fn mk_same_turn_state(
 /// the burn flag was snapshotted from the pre-turn state and the second leg
 /// dealt full physical damage.
 test "resolve_moves: faster Will-O-Wisp halves slower target's physical damage same turn" {
+  crit_override(Some(false))
   let burner = mk_stat_pokemon("burner", 200, 100, 120)
   let hitter = mk_stat_pokemon("hitter", 200, 150, 60)
   let wowisp = mk_move_move(
@@ -994,6 +1000,7 @@ test "resolve_moves: faster Will-O-Wisp halves slower target's physical damage s
   // Damage dealt to my active must be the burn-halved value, NOT the full one.
   @debug.assert_eq(200 - ns.my_hps[0], halved)
   assert_true(200 - ns.my_hps[0] != normal)
+  crit_override(None)
 }
 
 ///|
@@ -1003,6 +1010,7 @@ test "resolve_moves: faster Will-O-Wisp halves slower target's physical damage s
 /// regression where the fix over-applied the halving to every first-leg burn
 /// regardless of action order.
 test "resolve_moves: slower Will-O-Wisp does NOT halve the faster attacker's damage this turn" {
+  crit_override(Some(false))
   let burner = mk_stat_pokemon("burner", 200, 100, 60)
   let hitter = mk_stat_pokemon("hitter", 200, 150, 120)
   let wowisp = mk_move_move(
@@ -1041,6 +1049,7 @@ test "resolve_moves: slower Will-O-Wisp does NOT halve the faster attacker's dam
   // But the hitter already attacked at full damage this turn — not halved.
   @debug.assert_eq(200 - ns.my_hps[0], normal)
   assert_true(200 - ns.my_hps[0] != halved)
+  crit_override(None)
 }
 
 ///|
@@ -1089,6 +1098,7 @@ test "resolve_moves: faster Spore locks slower target out of the same turn" {
 /// Guard against regressing the rule by accidentally blocking fresh-paralyze
 /// targets the same way Sleep does.
 test "resolve_moves: faster Thunder Wave still lets slower target attack this turn" {
+  crit_override(Some(false))
   let twaver = mk_stat_pokemon("twaver", 200, 100, 120)
   let hitter = mk_stat_pokemon("hitter", 200, 150, 60)
   let twave = mk_move_move(
@@ -1117,6 +1127,7 @@ test "resolve_moves: faster Thunder Wave still lets slower target attack this tu
   // Fresh paralysis does not block the current turn's action; the hitter's
   // physical damage lands at its full (non-burn) value.
   @debug.assert_eq(200 - ns.my_hps[0], normal)
+  crit_override(None)
 }
 
 ///|
@@ -1480,7 +1491,9 @@ test "attempt_turn_with_cache: forced switch after recharger faints to EOT" {
     my_status: [@model.Poison, @model.None],
     opp_status: [@model.None],
     my_must_recharge: [false, false],
+    my_crit_boost: [0, 0],
     opp_must_recharge: [false],
+    opp_crit_boost: [0],
     my_item_consumed: [false, false],
     my_disguise_busted: [false, false],
     opp_item_consumed: [false],
@@ -1536,6 +1549,7 @@ test "attempt_turn_with_cache: forced switch after recharger faints to EOT" {
     my_traced: [],
     opp_traced: [],
     turn: 0,
+    stat_herb_live: 0,
   }
   let outs1 = attempt_turn_with_cache(
     s0,

@@ -144,7 +144,7 @@ fn nash_cli_error_message(err : @payoff.NashCliError) -> String {
 fn cmd_select() -> @admiral.CommandDef {
   @admiral.command(
     name="select",
-    description="stdin のチーム JSON から選出のナッシュ均衡を計算する。format は single（既定）/ singles / double / doubles。team_payoff_model を省略すると single は switching_game（turn_limit が 4 以上なら screening に自動昇格）、double は double_dp:1。double_turn / double_rollout:<trials>:<seed>:<turn_limit> / double_dp:<turn_limit> は double 専用。switching_game と screened_switching_game は single 専用。double の selection は先発2＋控え2で、selection_roles は [lead, lead, bench, bench]。ダブルの状態異常は やけど・どく・もうどく・まひ・ねむり・こおり。割合反動・自滅・吸収・自分への変化回復・たべのこし・メガシンカ・ひらいしんの引きつけ・設置も扱う。ひるみ（先攻の攻撃だけ。範囲は対象ごと。最終ターンだけ確率を分岐）と stat_effects の能力変化（A/B/C/D/S。自分は 1 回、当たったスロットは相手でも味方でも）も扱う。こんらん・メロメロ・あくびも扱う（該当技が先発にも控えにも無い入力は判定しない。DP のこんらん持続は代表値 4。ぼうじんゴーグルとあかいいとは items に無く、ミストフィールドは地上のこんらんを止める）。天候とフィールドは起点の技か特性が先発か控えにあるときだけ（持続 5。威力、砂と雪の防御、砂の終了ダメージ、天候素早さ、あめうけざら・アイスボディ・サンパワー・かんそうはだ、グラス回復、ミストとエレキの状態防止、サイコの先制防止）。未対応: 命中ランクと回避ランク、確率つきの能力変化（DB に chance が無い）、てんのめぐみ（tokusei に無い）、よびみずの引きつけ（シャリタツの特性。本文はあるが未接続）、接触による状態異常、ばけのかわ、最大 HP 反動、わるあがきの反動、やどりぎのタネ、いたみわけ、ねがいごと、キングシールドの攻撃低下とフォルム、トーチカのどく、ゴーストダイブの溜め、しろいハーブ、スポットライト（available=0 の守り技を含む）。pkdx damage --double は範囲技の 0.75 倍で、この format とは別。",
+    description="stdin のチーム JSON から選出のナッシュ均衡を計算する。format は single（既定）/ singles / double / doubles。team_payoff_model を省略すると single は switching_game（turn_limit が 4 以上なら screening に自動昇格）、double は double_dp:1。double_turn / double_rollout:<trials>:<seed>:<turn_limit> / double_dp:<turn_limit> は double 専用。switching_game と screened_switching_game は single 専用。double の selection は先発2＋控え2で、selection_roles は [lead, lead, bench, bench]。ダブルの状態異常は やけど・どく・もうどく・まひ・ねむり・こおり。割合反動・自滅・吸収・自分への変化回復・たべのこし・メガシンカ・ひらいしんの引きつけ・よびみずの引きつけ（みず単体を同じ経路で寄せ、無効にして特攻 +1。範囲は寄せない。誰も持っていなければ判定しない）・もらいび（ほのおを無効にしてそのスロットをもらいび状態にする。引き寄せも特攻上昇も無い。状態中の自分のほのお技だけ威力 1.5 倍。交代で消える。誰も持っていなければ判定しない）・設置も扱う。こうそくスピンとキラースピンは命中で自分のバインドと自分側の設置を外す。ひるみ（先攻の攻撃だけ。範囲は対象ごと。最終ターンだけ確率を分岐）と stat_effects の能力変化（A/B/C/D/S。自分は 1 回、当たったスロットは相手でも味方でも）も扱う。こんらん・メロメロ・あくびも扱う（該当技が先発にも控えにも無い入力は判定しない。DP のこんらん持続は代表値 4。ぼうじんゴーグルとあかいいとは items に無く、ミストフィールドは地上のこんらんを止める）。天候とフィールドは起点の技か特性が先発か控えにあるときだけ（持続 5。威力、砂と雪の防御、砂の終了ダメージ、天候素早さ、あめうけざら・アイスボディ・サンパワー・かんそうはだ、グラス回復、ミストとエレキの状態防止、サイコの先制防止）。しろいハーブ（下がった能力を 0 に戻して消費）とものまねハーブ（相手の上昇を同じだけコピーして消費。ダブルは味方をコピーしない）は、誰かが持っているときだけ判定する。本文に百分率がある能力変化（A/B/C/D/S。相手低下と自分上昇。げんしのちからは 1 回。りんぷんは相手だけ。該当技が無い入力は枝を分けない。命中と回避は除く）も扱う。未対応: 命中ランクと回避ランク、てんのめぐみ（tokusei に無い）、接触による状態異常、ばけのかわ、最大 HP 反動、わるあがきの反動、やどりぎのタネ、いたみわけ、ねがいごと、キングシールドの攻撃低下とフォルム、トーチカのどく、2 ターン技の溜め（ゴーストダイブも含めて溜めずにそのターンに撃つ）、壁、ほろびのうた、スポットライト（available=0 の守り技を含む）。pkdx damage --double は範囲技の 0.75 倍で、この format とは別。",
     options=[
       @admiral.string(
         "progress",
@@ -689,6 +689,39 @@ fn run_select_shard_cmd(ctx : @admiral.Context) -> Unit {
 }
 
 ///|
+/// 持ち物の名前を champions.db の items で確かめ、最初に見つかった無い名前のエラー文を
+/// 返す。select はこれまで DB 無しで動いていたので、champions.db が見つからないときは
+/// 確かめずに stderr へ 1 行だけ書いて進める。
+fn check_select_items(raw : String) -> String? {
+  let refs = @payoff.select_item_refs(raw)
+  if refs.length() == 0 {
+    return None
+  }
+  let champions_path = match resolve_db_path() {
+    Ok(p) => resolve_champions_db_path_from(p)
+    Err(_) => ""
+  }
+  if champions_path.length() == 0 || !@db.file_exists(champions_path) {
+    pkdx_eprintln(
+      @db.to_c_bytes(
+        "Warning: champions.db が見つからないので、持ち物の名前を確かめずに計算します",
+      ),
+    )
+    return None
+  }
+  with_db(version=@model.Champions, fn(db) {
+    for r in refs {
+      let (place, name) = r
+      match @db.check_champions_item(db, place, name, champions_path) {
+        Err(e) => return Some(e)
+        Ok(_) => ()
+      }
+    }
+    None
+  })
+}
+
+///|
 fn run_select_cmd(ctx : @admiral.Context) -> Unit {
   let mode = ctx_str(ctx, "progress")
   let log_every = ctx_int(ctx, "progress-every")
@@ -733,6 +766,13 @@ fn run_select_cmd(ctx : @admiral.Context) -> Unit {
     }
   }
   let raw = read_stdin_json()
+  match check_select_items(raw) {
+    Some(msg) => {
+      exit_error(msg)
+      return
+    }
+    None => ()
+  }
   // Open the L2 damage cache once so the SwitchingGame DP inside
   // `run_select` can reuse 16-roll results from previous nash sessions.
   // Failure to open is non-fatal — we just fall back to L1-only behavior.

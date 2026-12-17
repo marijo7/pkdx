@@ -20,13 +20,14 @@
 /// ひんしにしても張る。範囲ではないので層は 1 回。
 ///
 /// 外す（available = 1）:
-/// こうそくスピン `_229`（target 0）は命中で味方の場の 4 つを外し素早さ +1。
+/// こうそくスピン `_229`（target 0）は命中で味方の場の 4 つと自分のバインドを外し素早さ +1。
 /// キラースピン `_866`（target 5、相手全員）は命中した対象ごとにどくを試し、
-/// 味方の場は 1 回外す。きりばらい `_432`（target 0）は当たった側の 4 つ。
-/// まもるでは止まる。回避低下と壁・フィールドはダブルに無いので外さない。
+/// 味方の場と自分のバインドは 1 回外す。きりばらい `_432`（target 0）は当たった側の 4 つ。
+/// まもるでは止まる。回避低下と壁はダブルに無いので外さない。フィールドも外さない。
 /// おかたづけ `_882`（target 7）は両側と攻撃・素早さ +1。みがわりは未モデル。
 /// コートチェンジ `_756`（target 10）は設置が 1 つでもあるとき 4 種を入れ替える。
-/// バインド・やどりぎのタネはダブルの状態に無い。
+/// こうそくスピンとキラースピンは `bind_live != 0` のとき自分のバインドも外す。
+/// やどりぎのタネはダブルの状態に無い。
 /// ホイールスピンは available = 0 なので入れない。
 ///
 /// 先発と控えのどちらにも設置へ触る技が無いときは `hazard_live = 0`。
@@ -269,18 +270,26 @@ fn on_hazard_connect(
     clear_hazard_side(state, true)
     clear_hazard_side(state, false)
     let slot = live_slot(state, actor)
+    let before = rank_before(state, slot_index(slot))
     if !move_has_self_stat(mv, 0) {
       raise_own_stage(state, slot, atk.ability, 0, 1)
     }
     if !move_has_self_stat(mv, 4) {
       raise_own_stage(state, slot, atk.ability, 4, 1)
     }
+    settle_double_slot(state, slot_index(slot), before, my, opp)
     return
   }
   if clears_user_hazards(mv.name) {
     clear_hazard_side(state, actor.is_me)
+    if state.bind_live != 0 {
+      clear_bind_slot(state, slot_index(live_slot(state, actor)))
+    }
     if mv.name == "こうそくスピン" && !move_has_self_stat(mv, 4) {
-      raise_own_stage(state, live_slot(state, actor), atk.ability, 4, 1)
+      let slot = live_slot(state, actor)
+      let before = rank_before(state, slot_index(slot))
+      raise_own_stage(state, slot, atk.ability, 4, 1)
+      settle_double_slot(state, slot_index(slot), before, my, opp)
     }
     poison_from_killer_spin(state, target, mv, my, opp)
   }
@@ -463,6 +472,7 @@ fn apply_one_entry_hazard(
   let mon = defender_of(state, slot, my, opp)
   let hps = [hp_at(state, slot)]
   let st = [status_at(state, slot)]
+  let before = rank_before(state, idx)
   let ranks = read_ranks(state, idx)
   let toxic_next = apply_entry_hazards(
     [mon],
@@ -480,6 +490,7 @@ fn apply_one_entry_hazard(
   set_hp(state, slot, hps[0])
   set_status(state, slot, st[0])
   write_ranks(state, idx, ranks)
+  settle_double_slot(state, idx, before, my, opp)
   if state.hazards.length() >= 8 {
     state.hazards[hazard_base(mine) + 2] = toxic_next
   }

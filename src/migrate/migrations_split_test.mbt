@@ -33,6 +33,9 @@ test "migrations() is the concatenation of pokedex + champions" {
       #|  "020_move_meta_fake_out",
       #|  "021_move_meta_upper_hand",
       #|  "022_move_meta_confusion",
+      #|  "023_move_meta_chance_stat",
+      #|  "024_move_meta_damage_stat",
+      #|  "025_move_meta_status_stat",
       #|  "008_champions_init_schema",
       #|  "009_champions_pokemon",
       #|  "010_champions_moves",
@@ -74,6 +77,9 @@ test "migrations_pokedex hosts the live pokedex-side entries" {
     "020_move_meta_fake_out",
     "021_move_meta_upper_hand",
     "022_move_meta_confusion",
+    "023_move_meta_chance_stat",
+    "024_move_meta_damage_stat",
+    "025_move_meta_status_stat",
   ]
   assert_true(pdx.length() == expected.length())
   for i = 0; i < expected.length(); i = i + 1 {

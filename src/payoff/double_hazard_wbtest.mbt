@@ -286,6 +286,7 @@ test "toxic spikes are absorbed by the faster poison type before the ally" {
 
 ///|
 test "follow me then stone axe sets rocks only when the redirected hit lands" {
+  crit_override(Some(false))
   let axe = mk_move("がんせきアックス", "いわ", @model.Physical, 65, accuracy=101)
   let miss = mk_move("がんせきアックス", "いわ", @model.Physical, 65, accuracy=0)
   let edge = mk_move("ひけん・ちえなみ", "あく", @model.Physical, 65, accuracy=101)
@@ -357,6 +358,7 @@ test "follow me then stone axe sets rocks only when the redirected hit lands" {
   )
   @debug.assert_eq(hazard_at(layered, true, HAZARD_SPIKES), 1)
   @debug.assert_eq(layered.my_hp[0], 220)
+  crit_override(None)
 }
 
 ///|
@@ -492,6 +494,77 @@ test "rapid spin, killer spin, defog, tidy up and court change edit layers" {
   @debug.assert_eq(hazard_at(swapped, true, HAZARD_STEALTH), 0)
   @debug.assert_eq(hazard_at(swapped, false, HAZARD_STEALTH), 1)
   @debug.assert_eq(hazard_at(swapped, false, HAZARD_SPIKES), 0)
+}
+
+///|
+test "rapid spin and killer spin clear the user's bind" {
+  let spin = mk_move("こうそくスピン", "ノーマル", @model.Physical, 50, accuracy=101)
+  let miss = mk_move("こうそくスピン", "ノーマル", @model.Physical, 50, accuracy=0)
+  let killer = mk_move("キラースピン", "どく", @model.Physical, 30, accuracy=101)
+  let wrap = mk_move("まきつく", "ノーマル", @model.Physical, 15, accuracy=90)
+  let splash = dh_move("はねる", 0, 101)
+  let bench = dh_mon("Wrap", "ノーマル", 200, 10, wrap)
+  let foe = dh_mon("Foe", "ノーマル", 220, 20, splash)
+  let opp = dh_four(foe, foe, dg_dead(), dg_dead())
+  let spinner = dh_mon("Spin", "ノーマル", 220, 80, spin)
+  let my = dh_four(spinner, bench, dg_dead(), dg_dead())
+  let state = fresh_field(my, opp)
+  @debug.assert_eq(state.bind_live, 1)
+  add_hazard_layer(state, true, HAZARD_STEALTH)
+  put_double_bind(state, @doubles.MyLeft, dh_actor(false, 0), 4)
+  let (_, spun) = resolve_opening_turn(
+    new_double_eval(),
+    state,
+    my,
+    opp,
+    [[0], [7], [7], [7]],
+    [[7], [7], [7], [7]],
+    Some(@doubles.UseOn(0, @doubles.FoeLeft)),
+    None,
+    Some(@doubles.Use(0)),
+    None,
+  )
+  @debug.assert_eq(nibble_at(spun.bind, 0), 0)
+  @debug.assert_eq(hazard_at(spun, true, HAZARD_STEALTH), 0)
+  @debug.assert_eq(field_rank(spun, 0, 4), 1)
+  let misser = dh_mon("Miss", "ノーマル", 220, 80, miss)
+  let miss_my = dh_four(misser, bench, dg_dead(), dg_dead())
+  let missed_state = fresh_field(miss_my, opp)
+  add_hazard_layer(missed_state, true, HAZARD_STEALTH)
+  put_double_bind(missed_state, @doubles.MyLeft, dh_actor(false, 0), 4)
+  let (_, after_miss) = resolve_opening_turn(
+    new_double_eval(),
+    missed_state,
+    miss_my,
+    opp,
+    [[0], [7], [7], [7]],
+    [[7], [7], [7], [7]],
+    Some(@doubles.UseOn(0, @doubles.FoeLeft)),
+    None,
+    Some(@doubles.Use(0)),
+    None,
+  )
+  assert_true(nibble_at(after_miss.bind, 0) != 0)
+  @debug.assert_eq(hazard_at(after_miss, true, HAZARD_STEALTH), 1)
+  let poisoner = dh_mon("Kill", "ノーマル", 220, 80, killer)
+  let kill_my = dh_four(poisoner, bench, dg_dead(), dg_dead())
+  let killed_state = fresh_field(kill_my, opp)
+  add_hazard_layer(killed_state, true, HAZARD_STEALTH)
+  put_double_bind(killed_state, @doubles.MyLeft, dh_actor(false, 0), 4)
+  let (_, killed) = resolve_opening_turn(
+    new_double_eval(),
+    killed_state,
+    kill_my,
+    opp,
+    [[5], [7], [7], [7]],
+    [[7], [7], [7], [7]],
+    Some(@doubles.Use(0)),
+    None,
+    Some(@doubles.Use(0)),
+    None,
+  )
+  @debug.assert_eq(nibble_at(killed.bind, 0), 0)
+  @debug.assert_eq(hazard_at(killed, true, HAZARD_STEALTH), 0)
 }
 
 ///|

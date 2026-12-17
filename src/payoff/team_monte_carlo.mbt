@@ -34,6 +34,9 @@ fn best_expected_damage(
   atk_hp? : Int = 0,
   atk_max_hp? : Int = 0,
   atk_flash_fire? : Bool = false,
+  def_hp? : Int = -1,
+  hp_live? : Int = 0,
+  extra_live? : Int = 0,
   only_move? : Int = -1,
   def_reflect? : Int = 0,
   def_light? : Int = 0,
@@ -96,19 +99,23 @@ fn best_expected_damage(
     let hit_wall = screen_wall(
       def_reflect, def_light, def_aurora, mv.category, atk.ability, mv.name,
     )
-    let r = @damage.calc_damage(
-      build_input_with_ranks(
-        atk_for_calc,
-        dfn_eff,
-        mv,
-        ar,
-        dr,
-        weather~,
-        field~,
-        protean_consumed=atk_consumed,
-        wall=hit_wall,
-      ),
+    let mv_calc = if hp_live == 0 && extra_live == 0 {
+      mv
+    } else {
+      payoff_scaled_move(mv, atk_for_calc, dfn_eff, atk_hp, def_hp, hp_live, extra_live)
+    }
+    let input = build_input_with_ranks(
+      atk_for_calc,
+      dfn_eff,
+      mv_calc,
+      ar,
+      dr,
+      weather~,
+      field~,
+      protean_consumed=atk_consumed,
+      wall=hit_wall,
     )
+    let r = @damage.calc_damage(input)
     // ばけのかわ (Disguise) greedy コヒーレンス: defender が intact な ばけのかわ
     // 持ちのとき、greedy が見る期待ダメージも「初段ブロック + chip」済みの reduced
     // 値にする。さもないと greedy が実際は無効化される攻撃を過大評価し、実ダメージ
@@ -117,18 +124,14 @@ fn best_expected_damage(
     // `disguise_reduced_mean` を variant 加重平均 (= avg_damage 相当) で適用する。
     // greedy は burn を模さないので atk_burn=false 固定 (best_expected_damage 全体
     // が burn 非考慮なのと整合)。
-    let avg = if def_disguise_intact && !r.is_immune {
-      let chip = r.defender_hp / 8
-      let mut acc = 0.0
-      for vi = 0; vi < r.variants.length(); vi = vi + 1 {
-        let v = r.variants[vi]
-        let mean = disguise_reduced_mean(v, mv.category, false, chip)
-        acc = acc + v.probability * mean.to_double()
-      }
-      acc
-    } else {
-      avg_damage(r)
-    }
+    // 急所は静的要素 (技・特性・道具) の急所キーだけ。揮発・毒は方策では見ない。
+    let avg = policy_avg_damage(
+      r,
+      input,
+      attack_crit_key(atk_eff, dfn_eff, false, false, mv_calc, 0, false),
+      mv.category,
+      def_disguise_intact,
+    )
     if avg > best {
       best = avg
     }
@@ -201,6 +204,9 @@ fn mc_mega_damage(
   def_reflect : Int,
   def_light : Int,
   def_aurora : Int,
+  def_hp? : Int = -1,
+  hp_live? : Int = 0,
+  extra_live? : Int = 0,
 ) -> (Double, Int) {
   let view = mc_flatten_mega(atk)
   let intact = disguise_intact_mc(
@@ -226,6 +232,9 @@ fn mc_mega_damage(
     def_reflect~,
     def_light~,
     def_aurora~,
+    def_hp~,
+    hp_live~,
+    extra_live~,
   )
   if only_move >= 0 {
     return (dmg, only_move)
@@ -247,6 +256,9 @@ fn mc_mega_damage(
       def_reflect~,
       def_light~,
       def_aurora~,
+      def_hp~,
+      hp_live~,
+      extra_live~,
     ) {
     Some(i) => i
     None => 0
@@ -279,6 +291,9 @@ fn mc_prefer_mega(
   def_reflect : Int,
   def_light : Int,
   def_aurora : Int,
+  def_hp? : Int = -1,
+  hp_live? : Int = 0,
+  extra_live? : Int = 0,
 ) -> (Double, Int) {
   if !legal {
     return (stay_value, -1)
@@ -301,6 +316,9 @@ fn mc_prefer_mega(
     def_reflect,
     def_light,
     def_aurora,
+    def_hp~,
+    hp_live~,
+    extra_live~,
   )
   let mega_value = raw / opp_hp_denom
   if mega_value > stay_value {
@@ -380,7 +398,15 @@ fn greedy_team_action(
   def_light? : Int = 0,
   def_aurora? : Int = 0,
   mega_used? : Bool = false,
+  hp_live? : Int = 0,
+  extra_live? : Int = 0,
+  foe_hps? : Array[Int] = [],
 ) -> TeamAction? {
+  let foe_cur = if opp_active >= 0 && opp_active < foe_hps.length() {
+    foe_hps[opp_active]
+  } else {
+    -1
+  }
   // Stage 7 (Protean / Libero MC parity): per-slot ロックを greedy 評価に
   // 渡すための helper。slot が範囲外 / 配列未指定 (テスト用 default [] ) のとき
   // "" を返す (= override 無し)。
@@ -432,11 +458,14 @@ fn greedy_team_action(
         def_protean_locked=opp_locked,
         def_disguise_intact=opp_def_intact,
         atk_hp=my_hps[s],
-        atk_max_hp=my_team[s].pokemon.hp,
+        atk_max_hp=combatant_max_hp(my_team[s]),
         atk_flash_fire=flash_fire_lit(my_flash_fire, s),
         def_reflect~,
         def_light~,
         def_aurora~,
+        def_hp=foe_cur,
+        hp_live~,
+        extra_live~,
       )
       if score > best_score {
         best_score = score
@@ -462,12 +491,15 @@ fn greedy_team_action(
         opp_active,
         opp_disguise_busted,
         my_hps[active],
-        my_team[active].pokemon.hp,
+        combatant_max_hp(my_team[active]),
         flash_fire_lit(my_flash_fire, active),
         two_turn_lock,
         def_reflect,
         def_light,
         def_aurora,
+        def_hp=foe_cur,
+        hp_live~,
+        extra_live~,
       )
       let base_raw = best_expected_damage(
         my_team[active],
@@ -480,12 +512,15 @@ fn greedy_team_action(
         def_protean_locked=locked_of(opp_protean_locked, opp_active),
         def_disguise_intact=opp_def_intact,
         atk_hp=my_hps[active],
-        atk_max_hp=my_team[active].pokemon.hp,
+        atk_max_hp=combatant_max_hp(my_team[active]),
         atk_flash_fire=flash_fire_lit(my_flash_fire, active),
         only_move=two_turn_lock,
         def_reflect~,
         def_light~,
         def_aurora~,
+        def_hp=foe_cur,
+        hp_live~,
+        extra_live~,
       )
       if mega_raw > base_raw {
         return Some(TmMega(two_turn_lock))
@@ -545,7 +580,7 @@ fn greedy_team_action(
       return None
     }
     let opp_hp_denom = {
-      let h = opp_team[opp_active].pokemon.hp
+      let h = combatant_max_hp(opp_team[opp_active])
       if h > 0 {
         h.to_double()
       } else {
@@ -566,12 +601,15 @@ fn greedy_team_action(
         def_protean_locked=opp_locked,
         def_disguise_intact=opp_def_intact,
         atk_hp=my_hps[active],
-        atk_max_hp=my_team[active].pokemon.hp,
+        atk_max_hp=combatant_max_hp(my_team[active]),
         atk_flash_fire=flash_fire_lit(my_flash_fire, active),
         only_move=choice_lock,
         def_reflect~,
         def_light~,
         def_aurora~,
+        def_hp=foe_cur,
+        hp_live~,
+        extra_live~,
       )
     } else {
       0.0
@@ -595,11 +633,14 @@ fn greedy_team_action(
           def_protean_locked=opp_locked,
           def_disguise_intact=opp_def_intact,
           atk_hp=my_hps[s],
-          atk_max_hp=my_team[s].pokemon.hp,
+          atk_max_hp=combatant_max_hp(my_team[s]),
           atk_flash_fire=flash_fire_lit(my_flash_fire, s),
           def_reflect~,
           def_light~,
           def_aurora~,
+          def_hp=foe_cur,
+          hp_live~,
+          extra_live~,
         ) /
         opp_hp_denom
       if v > best_switch_value {
@@ -622,12 +663,15 @@ fn greedy_team_action(
       opp_active,
       opp_disguise_busted,
       my_hps[active],
-      my_team[active].pokemon.hp,
+      combatant_max_hp(my_team[active]),
       flash_fire_lit(my_flash_fire, active),
       choice_lock,
       def_reflect,
       def_light,
       def_aurora,
+      def_hp=foe_cur,
+      hp_live~,
+      extra_live~,
     )
     if best_switch >= 0 && best_switch_value > active_value + SWITCH_HYSTERESIS {
       return Some(TmSwitch(best_switch))
@@ -692,7 +736,7 @@ fn greedy_team_action(
   }
   // Greedy: stay vs best-switch comparison, normalised by opp active max HP.
   let opp_hp_denom = {
-    let h = opp_team[opp_active].pokemon.hp
+    let h = combatant_max_hp(opp_team[opp_active])
     if h > 0 {
       h.to_double()
     } else {
@@ -712,11 +756,14 @@ fn greedy_team_action(
       def_protean_locked=opp_locked,
       def_disguise_intact=opp_def_intact,
       atk_hp=my_hps[active],
-      atk_max_hp=my_team[active].pokemon.hp,
+      atk_max_hp=combatant_max_hp(my_team[active]),
       atk_flash_fire=flash_fire_lit(my_flash_fire, active),
       def_reflect~,
       def_light~,
       def_aurora~,
+      def_hp=foe_cur,
+      hp_live~,
+      extra_live~,
     ) /
     opp_hp_denom
   let mut best_switch = -1
@@ -737,11 +784,14 @@ fn greedy_team_action(
         def_protean_locked=opp_locked,
         def_disguise_intact=opp_def_intact,
         atk_hp=my_hps[s],
-        atk_max_hp=my_team[s].pokemon.hp,
+        atk_max_hp=combatant_max_hp(my_team[s]),
         atk_flash_fire=flash_fire_lit(my_flash_fire, s),
         def_reflect~,
         def_light~,
         def_aurora~,
+        def_hp=foe_cur,
+        hp_live~,
+        extra_live~,
       ) /
       opp_hp_denom
     if v > best_switch_value {
@@ -764,12 +814,15 @@ fn greedy_team_action(
     opp_active,
     opp_disguise_busted,
     my_hps[active],
-    my_team[active].pokemon.hp,
+    combatant_max_hp(my_team[active]),
     flash_fire_lit(my_flash_fire, active),
     -1,
     def_reflect,
     def_light,
     def_aurora,
+    def_hp=foe_cur,
+    hp_live~,
+    extra_live~,
   )
   if best_switch >= 0 && best_switch_value > active_value + SWITCH_HYSTERESIS {
     return Some(TmSwitch(best_switch))
@@ -794,11 +847,14 @@ fn greedy_team_action(
       def_protean_locked=opp_locked,
       def_disguise_intact=opp_def_intact,
       atk_hp=my_hps[active],
-      atk_max_hp=my_team[active].pokemon.hp,
+      atk_max_hp=combatant_max_hp(my_team[active]),
       atk_flash_fire=flash_fire_lit(my_flash_fire, active),
       def_reflect~,
       def_light~,
       def_aurora~,
+      def_hp=foe_cur,
+      hp_live~,
+      extra_live~,
     ) {
     Some(i) => Some(TmUseMove(i))
     None => Some(TmUseMove(0))
@@ -871,9 +927,19 @@ fn team_apply_post_hit(
   immune? : Bool = false,
   defender_flash_fire? : Array[Bool] = [],
   defender_status? : Array[@model.StatusCondition] = [],
+  herb_live? : Int = 0,
+  attacker_consumed? : Array[Bool] = [],
+  defender_consumed? : Array[Bool] = [],
+  extra_live? : Int = 0,
+  rng? : @random.Rand? = None,
+  attacker_locked? : Array[String] = [],
+  // この命中で相手の HP が減った量 (`before - res_hp`)。0 なら相手への確定能力低下 (追加効果) は付かない。
+  hp_lost? : Int = 1,
 ) -> Unit {
+  let before_atk = stage_snapshot(herb_live, attacker_ranks)
+  let before_def = stage_snapshot(herb_live, defender_ranks)
   // 吸収 (そうしょく / ちくでん / ちょすい / かんそうはだ / でんきエンジン /
-  // ひらいしん / もらいび): 技は当たらない。防御側のランク上昇と 1/4 回復だけ行い、
+  // ひらいしん / よびみず / もらいび): 技は当たらない。防御側のランク上昇と 1/4 回復だけ行い、
   // 以降の効果 (stat_effects / recoil / 回復 / 寄生 / ねがいごと / self_ko / recharge)
   // は起きない。崩れは呼び出し側が `res_immune` で先に適用する (ダメージ技は
   // `check_def_immunity` で immune)。Protean の記録は呼び出し側 (DP と同じ)。
@@ -891,10 +957,7 @@ fn team_apply_post_hit(
     if defender_hps[defender_active] > 0 {
       match ability_absorb_boost(absorb_ability) {
         Some((stat, delta)) =>
-          defender_ranks[stat] = clamp_rank_for(
-            absorb_ability,
-            defender_ranks[stat] + delta,
-          )
+          apply_self_stage_delta(defender_ranks, absorb_ability, stat, delta)
         None => ()
       }
       if absorb_ability == "もらいび" &&
@@ -902,11 +965,17 @@ fn team_apply_post_hit(
         defender_active < defender_flash_fire.length() {
         defender_flash_fire[defender_active] = true
       }
-      let max_hp = effective_hp(defender_team[defender_active])
+      let max_hp = combatant_max_hp(defender_team[defender_active])
       defender_hps[defender_active] = absorb_healed_hp(
         absorb_ability,
         defender_hps[defender_active],
         max_hp,
+      )
+    }
+    if herb_live != 0 {
+      copy_rises_both(
+        before_atk, attacker_ranks, attacker_team, attacker_active, attacker_hps, attacker_consumed,
+        before_def, defender_ranks, defender_team, defender_active, defender_hps, defender_consumed,
       )
     }
     return
@@ -940,16 +1009,43 @@ fn team_apply_post_hit(
   // メガ後は書き戻した種族のタイプ。フラワーベール以外は
   // ability_blocks_opp_stat_drop が type を読まない。
   let defender_mon = defender_team[defender_active].pokemon
+  // 相手への確定能力低下は追加効果: ちからずく / りんぷん / HP 減少なしで落とす (DP と同じ SSoT)。
+  let opp_drop_mv = opp_drop_secondary_gated(
+    mv,
+    hp_lost,
+    attacker_ability,
+    defender_ability,
+  )
   apply_stat_effects(
     attacker_ranks,
     defender_ranks,
     opp_alive,
-    mv,
+    opp_drop_mv,
     attacker_ability~,
     defender_ability~,
     defender_type1=defender_mon.type1,
     defender_type2=defender_mon.type2,
   )
+  if extra_live != 0 {
+    apply_mc_v130(
+      attacker_team,
+      attacker_active,
+      attacker_ranks,
+      attacker_hps,
+      attacker_locked,
+      defender_team,
+      defender_active,
+      defender_ranks,
+      defender_hps,
+      defender_consumed,
+      mv,
+      attacker_ability,
+      defender_ability,
+      opp_alive,
+      herb_live,
+      rng,
+    )
+  }
   if mv.recoil_num > 0 && dmg > 0 {
     let raw = dmg * mv.recoil_num / mv.recoil_den
     let recoil = if raw < 1 { 1 } else { raw }
@@ -961,7 +1057,7 @@ fn team_apply_post_hit(
   // Stage 13: 回復技 (HealingEffect) を self_ko の **手前** で適用。じばく系 +
   // healing の組合せは現状ゲーム内には無いが、ある場合は self_ko 側 (HP=0 強制
   // 上書き) が後勝ち、という DP 側の順序契約を MC でも維持する。
-  let attacker_max = effective_hp(attacker_team[attacker_active])
+  let attacker_max = combatant_max_hp(attacker_team[attacker_active])
   let weather = weather_state[0]
   // Stage H (terrain × sleep): Rest がエレキ / ミストフィールド下で grounded
   // 使用者に失敗する DP 挙動を MC でも再現する。grounded は書き戻し後の
@@ -1014,7 +1110,7 @@ fn team_apply_post_hit(
     // PainSplit: 双方の HP を平均化し、各 max でクランプ。`apply_healing` は
     // attacker バッファしか書けないため LeechSeed と同様に専用パス。
     Some(@model.PainSplit) => {
-      let defender_max = effective_hp(defender_team[defender_active])
+      let defender_max = combatant_max_hp(defender_team[defender_active])
       let attacker_cur = attacker_hps[attacker_active]
       let defender_cur = defender_hps[defender_active]
       let avg = (attacker_cur + defender_cur) / 2
@@ -1099,6 +1195,12 @@ fn team_apply_post_hit(
       }
     }
   }
+  if herb_live != 0 {
+    copy_rises_both(
+      before_atk, attacker_ranks, attacker_team, attacker_active, attacker_hps, attacker_consumed,
+      before_def, defender_ranks, defender_team, defender_active, defender_hps, defender_consumed,
+    )
+  }
 }
 
 ///|
@@ -1106,7 +1208,7 @@ fn team_apply_post_hit(
 /// に渡す)。
 ///   - `wish_turns[0] > 0`: -= 1 (tick).
 ///   - tick 後 `wish_turns[0] == 0`: fire — `hps[active] > 0` なら
-///     `effective_hp(team[active]) / 2` ぶん回復 (max クランプ)。HP=0 受け手
+///     `combatant_max_hp(team[active]) / 2` ぶん回復 (max クランプ)。HP=0 受け手
 ///     には発動扱いだが HP は不変 (蘇生しない、本家挙動)。発動の有無に関わらず
 ///     `wish_turns[0] = -1` で idle 化、Wish 自体は消費される。
 ///   - `wish_turns[0] < 0` (idle, sentinel `-1`): no-op (fixpoint).
@@ -1129,7 +1231,7 @@ pub fn tick_and_fire_wish_inplace(
   }
   if wish_turns[0] == 0 {
     if active >= 0 && active < hps.length() && hps[active] > 0 {
-      let slot_max = effective_hp(team[active])
+      let slot_max = combatant_max_hp(team[active])
       add_hp_capped(hps, active, slot_max / 2, slot_max)
     }
     wish_turns[0] = -1
@@ -1240,6 +1342,11 @@ fn team_perform_attack(
   attacker_is_own? : Bool = true,
   screen_io? : Array[Int] = [],
   hazard_io? : Array[Int] = [],
+  attacker_hp? : Int = -1,
+  hp_live? : Int = 0,
+  extra_live? : Int = 0,
+  atk_crit_boost? : Int = 0,
+  def_poisoned? : Bool = false,
 ) -> (Int, Int, Bool, Bool) {
   // まもる自体。バッファを渡したときだけ stall を進める。渡さない既存呼び出しは従来の return。
   if protect_io.length() >= 2 && is_protect_move(mv.name) {
@@ -1381,11 +1488,18 @@ fn team_perform_attack(
   let atk_for_calc = attacker_for_flash_fire(
     attacker_eff, mv, weather, atk_flash_fire,
   )
-  let r = @damage.calc_damage(
+  let mv_calc = if hp_live == 0 && extra_live == 0 {
+    mv
+  } else {
+    payoff_scaled_move(
+      mv, atk_for_calc, defender_eff, attacker_hp, defender_hp, hp_live, extra_live,
+    )
+  }
+  let r_plain = @damage.calc_damage(
     build_input_with_ranks(
       atk_for_calc,
       defender_eff,
-      mv,
+      mv_calc,
       atk_rank,
       def_rank,
       weather~,
@@ -1394,11 +1508,42 @@ fn team_perform_attack(
       wall=hit_wall,
     ),
   )
-  if r.is_immune {
+  if r_plain.is_immune {
     // タイプ / 特性で無効: ばけのかわ は剥がれず chip も無い (DP `compute_damage_variants`
     // の immune 早期 return と一致)。自己効果は caller の `team_apply_post_hit`
     // (immune=true) が止める。
     return (defender_hp, 0, false, true)
+  }
+  // 急所: 攻撃ごとに 1 回引く (連続技も 1 回)。期待値は DP のヒット別混合と一致する
+  // (線形性)。急所キーが NONE (急所なし / `PKDX_NO_CRIT=1`) のときは乱数を引かず、
+  // 旧経路と同じ rng 消費になる。急所時は急所表から 1 ロール引く。
+  let crit_key = attack_crit_key(
+    attacker_eff,
+    defender_eff,
+    false,
+    false,
+    mv_calc,
+    atk_crit_boost,
+    def_poisoned,
+  )
+  let crit_hit = rand_bool(rng, crit_probability(crit_key))
+  let r = if crit_hit {
+    @damage.calc_damage(
+      build_input_with_ranks(
+        atk_for_calc,
+        defender_eff,
+        mv_calc,
+        atk_rank,
+        def_rank,
+        weather~,
+        field~,
+        protean_consumed=atk_consumed,
+        wall=hit_wall,
+        critical=true,
+      ),
+    )
+  } else {
+    r_plain
   }
   // burn 半減: 従来の単一ロール挙動 (物理 → raw/2) を helper 化。ばけのかわ の
   // chip は特性由来の固定ダメージなので burn 半減しない (later-hits 分にのみ掛ける)。
@@ -1426,7 +1571,7 @@ fn team_perform_attack(
     // 連続技は初段のみブロック → chip + (このロールの total − 初段) を通す。most-likely
     // variant を r.damages 由来と一致させて同一 rng index で初段を引く (単一ロール近似)。
     // hits が空 (per-hit 情報なし) なら全額ブロック扱い = 初段 = total → later 0。
-    let chip = effective_hp(defender) / 8
+    let chip = combatant_max_hp(defender) / 8
     let first_hit = match most_likely_variant(r) {
       Some(v) =>
         if v.hits.is_empty() {
@@ -1725,6 +1870,34 @@ fn mc_flinch_speed_boost(ranks : Array[Int], ability : String) -> Unit {
 }
 
 ///|
+fn mc_flinch_and_mirror(
+  live : Int,
+  ranks : Array[Int],
+  ability : String,
+  foe_team : Array[Combatant],
+  foe_slot : Int,
+  foe_hps : Array[Int],
+  foe_ranks : Array[Int],
+  foe_consumed : Array[Bool],
+) -> Unit {
+  if live == 0 {
+    mc_flinch_speed_boost(ranks, ability)
+    return
+  }
+  let before = ranks.copy()
+  mc_flinch_speed_boost(ranks, ability)
+  let deltas = positive_stage_deltas(before, ranks)
+  let foe_ability = if foe_slot >= 0 && foe_slot < foe_team.length() {
+    foe_team[foe_slot].ability
+  } else {
+    ""
+  }
+  let _ = try_mirror_copy(
+    foe_team, foe_slot, foe_hps, foe_ranks, foe_consumed, foe_ability, deltas,
+  )
+}
+
+///|
 /// 解凍 (こおり → None)。こおり以外は変えない。
 fn mc_thaw(defender_status : Array[@model.StatusCondition], slot : Int) -> Unit {
   match defender_status[slot] {
@@ -1939,7 +2112,7 @@ fn mc_attack_negated(
       foe_mv,
       foe_ability=defender.ability,
       foe_hp=defender_hp,
-      foe_max_hp=defender.pokemon.hp,
+      foe_max_hp=combatant_max_hp(defender),
     ) {
     return true
   }
@@ -1949,7 +2122,7 @@ fn mc_attack_negated(
       defender,
       attacker_ability=attacker.ability,
       attacker_hp=attacker_hp,
-      attacker_max_hp=attacker.pokemon.hp,
+      attacker_max_hp=combatant_max_hp(attacker),
     ) {
     return true
   }
@@ -1997,7 +2170,7 @@ fn mc_status_fail_before_hit(
     foe_mv,
     foe_ability=defender.ability,
     foe_hp=defender_hp,
-    foe_max_hp=defender.pokemon.hp,
+    foe_max_hp=combatant_max_hp(defender),
   ) {
     return false
   }
@@ -2007,7 +2180,7 @@ fn mc_status_fail_before_hit(
     defender,
     attacker_ability=attacker.ability,
     attacker_hp~,
-    attacker_max_hp=attacker.pokemon.hp,
+    attacker_max_hp=combatant_max_hp(attacker),
   ) {
     return false
   }
@@ -2077,13 +2250,17 @@ pub fn team_rollout(
   let own_hps = Array::make(own.length(), 0)
   let opp_hps = Array::make(opp.length(), 0)
   for i in 0..<own.length() {
-    own_hps[i] = own[i].pokemon.hp
+    own_hps[i] = combatant_max_hp(own[i])
   }
   for i in 0..<opp.length() {
-    opp_hps[i] = opp[i].pokemon.hp
+    opp_hps[i] = combatant_max_hp(opp[i])
   }
   let own_ranks = [0, 0, 0, 0, 0]
   let opp_ranks = [0, 0, 0, 0, 0]
+  let herb_live = roster_stat_herb_live(own_in, opp_in)
+  let v130 = roster_v130_flags(own_in, opp_in)
+  let hp_live = v130.hp
+  let extra_live = v130.extra
   let own_status : Array[@model.StatusCondition] = Array::make(
     own.length(),
     @model.None,
@@ -2098,6 +2275,9 @@ pub fn team_rollout(
   // turn after the forced skip.
   let own_must_recharge : Array[Bool] = Array::make(own.length(), false)
   let opp_must_recharge : Array[Bool] = Array::make(opp.length(), false)
+  // 急所の揮発ブースト (きあいだめ = 2)。交代で出ていく側は 0 に戻す。
+  let own_crit_boost : Array[Int] = Array::make(own.length(), 0)
+  let opp_crit_boost : Array[Int] = Array::make(opp.length(), 0)
   // Stage 13: 回復技 / 天候設定 / LeechSeed / Wish 用の state を追加。
   // DP 側 `SwitchingGameState` の対応フィールドと同じ semantics:
   //   - weather / weather_turns_left: 1-element 配列で out-param スタイル
@@ -2188,6 +2368,8 @@ pub fn team_rollout(
   // どちらもトレースでないときは下の 2 呼び出しが従来どおり。rng は消費しない。
   let own_status_lead : Array[@model.StatusCondition] = [own_status[0]]
   let opp_status_lead : Array[@model.StatusCondition] = [opp_status[0]]
+  let before_own_lead = stage_snapshot(herb_live, own_ranks)
+  let before_opp_lead = stage_snapshot(herb_live, opp_ranks)
   match resolve_trace_entries(
     own_base, 0, own_megaed, own_status_lead, own_ranks, own_traced,
     opp_base, 0, opp_megaed, opp_status_lead, opp_ranks, opp_traced,
@@ -2222,7 +2404,8 @@ pub fn team_rollout(
     }
   }
   // しろいハーブ: 先発の登場時いかく直後に両 lead を判定する (DP の lead 配線と同じ位置)。
-  apply_held_item_stat_reset_pair(
+  settle_pair_herbs(
+    herb_live, before_own_lead, before_opp_lead,
     own, own_active, own_hps, own_ranks, own_item_consumed,
     opp, opp_active, opp_hps, opp_ranks, opp_item_consumed,
   )
@@ -2264,6 +2447,9 @@ pub fn team_rollout(
       def_light=screen_buf[4],
       def_aurora=screen_buf[5],
       mega_used=own_mega_used,
+      hp_live~,
+      extra_live~,
+      foe_hps=opp_hps,
     )
     let a_opp = greedy_team_action(
       opp_active,
@@ -2302,6 +2488,9 @@ pub fn team_rollout(
       def_light=screen_buf[1],
       def_aurora=screen_buf[2],
       mega_used=opp_mega_used,
+      hp_live~,
+      extra_live~,
+      foe_hps=own_hps,
     )
     match (a_own, a_opp) {
       (None, _) => return -1.0
@@ -2411,7 +2600,7 @@ pub fn team_rollout(
                 Some(own[own_active].moves[mi]),
                 foe_ability=own[own_active].ability,
                 foe_hp=own_hps[own_active],
-                foe_max_hp=own[own_active].pokemon.hp,
+                foe_max_hp=combatant_max_hp(own[own_active]),
               ),
             ) ||
             (own_confusion > 0 && !own_start_recharging) ||
@@ -2449,7 +2638,7 @@ pub fn team_rollout(
                 Some(opp[opp_active].moves[mj]),
                 foe_ability=opp[opp_active].ability,
                 foe_hp=opp_hps[opp_active],
-                foe_max_hp=opp[opp_active].pokemon.hp,
+                foe_max_hp=combatant_max_hp(opp[opp_active]),
               ),
             ) ||
             (opp_confusion > 0 && !opp_start_recharging) ||
@@ -2638,7 +2827,7 @@ pub fn team_rollout(
               own[own_active].ability,
               own_hps,
               own_active,
-              own[own_active].pokemon.hp,
+              combatant_max_hp(own[own_active]),
             )
             own_status[own_active] = reset_toxic_counter_on_switch(
               own_status[own_active],
@@ -2654,6 +2843,7 @@ pub fn team_rollout(
             }
             clear_traced_slot(own_traced, own_active)
             clear_flash_fire_slot(own_flash_fire, own_active)
+            clear_crit_boost_slot(own_crit_boost, own_active)
             own_confusion = 0
             own_attract = 0
             opp_attract = 0
@@ -2674,7 +2864,7 @@ pub fn team_rollout(
               opp[opp_active].ability,
               opp_hps,
               opp_active,
-              opp[opp_active].pokemon.hp,
+              combatant_max_hp(opp[opp_active]),
             )
             opp_status[opp_active] = reset_toxic_counter_on_switch(
               opp_status[opp_active],
@@ -2687,6 +2877,7 @@ pub fn team_rollout(
             }
             clear_traced_slot(opp_traced, opp_active)
             clear_flash_fire_slot(opp_flash_fire, opp_active)
+            clear_crit_boost_slot(opp_crit_boost, opp_active)
             opp_confusion = 0
             own_attract = 0
             opp_attract = 0
@@ -2701,6 +2892,8 @@ pub fn team_rollout(
           }
           _ => ()
         }
+        let before_own_sw = stage_snapshot(herb_live, own_ranks)
+        let before_opp_sw = stage_snapshot(herb_live, opp_ranks)
         // 設置はランクリセットの後、いかくの前。層が 0 なら HP もフラグも変わらない。
         let mut own_entry_ko = false
         let mut opp_entry_ko = false
@@ -2823,7 +3016,8 @@ pub fn team_rollout(
         opp = overlay_traced_team(opp_base, opp_traced, opp_megaed)
         // しろいハーブ: 登場時いかく (双方の switch 解決後) の直後に両 active を判定する。
         // 技 (Step 3) より前なので、いかく で下がったランクはこのターンの技に効く前に解除される。
-        apply_held_item_stat_reset_pair(
+        settle_pair_herbs(
+          herb_live, before_own_sw, before_opp_sw,
           own, own_active, own_hps, own_ranks, own_item_consumed,
           opp, opp_active, opp_hps, opp_ranks, opp_item_consumed,
         )
@@ -2840,11 +3034,11 @@ pub fn team_rollout(
           let mv_own = own[own_active].moves[mi_own]
           let mv_opp = opp[opp_active].moves[mi_opp]
           let staged_spe_own = effective_speed(
-            own[own_active].pokemon.spe,
+            combatant_speed(own[own_active]),
             own_ranks[4],
           )
           let staged_spe_opp = effective_speed(
-            opp[opp_active].pokemon.spe,
+            combatant_speed(opp[opp_active]),
             opp_ranks[4],
           )
           // ランク → スカーフ → まひ。スカーフ以外は staged そのもの。
@@ -2874,7 +3068,7 @@ pub fn team_rollout(
               own[own_active].ability,
               mv_own,
               own_hps[own_active],
-              own[own_active].pokemon.hp,
+              combatant_max_hp(own[own_active]),
             ),
             eff_spe_own,
             opp[opp_active],
@@ -2882,7 +3076,7 @@ pub fn team_rollout(
               opp[opp_active].ability,
               mv_opp,
               opp_hps[opp_active],
-              opp[opp_active].pokemon.hp,
+              combatant_max_hp(opp[opp_active]),
             ),
             eff_spe_opp,
           )
@@ -3016,6 +3210,11 @@ pub fn team_rollout(
                 attacker_is_own=true,
                 screen_io=screen_buf,
                 hazard_io=hazard_buf,
+                atk_crit_boost=crit_boost_at(own_crit_boost, own_active),
+                def_poisoned=is_poisoned_at(opp_status, opp_active),
+                attacker_hp=own_hps[own_active],
+                hp_live~,
+                extra_live~,
               )
               opp_hps[opp_active] = res_hp
               if !res_immune && clears_user_hazards(mv_own.name) {
@@ -3035,9 +3234,15 @@ pub fn team_rollout(
                 own_hps, own_active, own_ranks, own_must_recharge, own_status, own_wish_turns,
                 own, opp_hps, opp_active, opp_ranks, opp_leech_seeded, opp, opp_megaed,
                 weather_state, weather_turns_state, field_state, field_turns_state,
-                mv_own, res_eff, immune=res_immune,
+                mv_own, res_eff, immune=res_immune, hp_lost=before - res_hp,
                 defender_flash_fire=opp_flash_fire,
                 defender_status=opp_status,
+                herb_live~,
+                attacker_consumed=own_item_consumed,
+                defender_consumed=opp_item_consumed,
+                extra_live~,
+                rng=Some(rng),
+                attacker_locked=own_protean_locked,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -3099,6 +3304,7 @@ pub fn team_rollout(
               )
               own_perish = own_perish_n
               opp_perish = opp_perish_n
+              mc_apply_focus_energy(mv_own, own_crit_boost, own_active)
               mc_thaw_target_after_secondary(opp_status, opp_active, mv_own, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -3192,7 +3398,10 @@ pub fn team_rollout(
                   opp_flinch,
                 )
                 if steadfast {
-                  mc_flinch_speed_boost(opp_ranks, opp[opp_active].ability)
+                  mc_flinch_and_mirror(
+                    herb_live, opp_ranks, opp[opp_active].ability,
+                    own, own_active, own_hps, own_ranks, own_item_consumed,
+                  )
                 }
                 opp_status[opp_active] = st
                 opp_attempt_acts = acts
@@ -3277,6 +3486,11 @@ pub fn team_rollout(
                 attacker_is_own=false,
                 screen_io=screen_buf,
                 hazard_io=hazard_buf,
+                atk_crit_boost=crit_boost_at(opp_crit_boost, opp_active),
+                def_poisoned=is_poisoned_at(own_status, own_active),
+                attacker_hp=opp_hps[opp_active],
+                hp_live~,
+                extra_live~,
               )
               own_hps[own_active] = res_hp
               if !res_immune && clears_user_hazards(mv_opp.name) {
@@ -3296,9 +3510,15 @@ pub fn team_rollout(
                 opp_hps, opp_active, opp_ranks, opp_must_recharge, opp_status, opp_wish_turns,
                 opp, own_hps, own_active, own_ranks, own_leech_seeded, own, own_megaed,
                 weather_state, weather_turns_state, field_state, field_turns_state,
-                mv_opp, res_eff, immune=res_immune,
+                mv_opp, res_eff, immune=res_immune, hp_lost=before - res_hp,
                 defender_flash_fire=own_flash_fire,
                 defender_status=own_status,
+                herb_live~,
+                attacker_consumed=opp_item_consumed,
+                defender_consumed=own_item_consumed,
+                extra_live~,
+                rng=Some(rng),
+                attacker_locked=opp_protean_locked,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -3360,6 +3580,7 @@ pub fn team_rollout(
               )
               opp_perish = opp_perish_n
               own_perish = own_perish_n
+              mc_apply_focus_energy(mv_opp, opp_crit_boost, opp_active)
               mc_thaw_target_after_secondary(own_status, own_active, mv_opp, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -3507,6 +3728,11 @@ pub fn team_rollout(
                 attacker_is_own=false,
                 screen_io=screen_buf,
                 hazard_io=hazard_buf,
+                atk_crit_boost=crit_boost_at(opp_crit_boost, opp_active),
+                def_poisoned=is_poisoned_at(own_status, own_active),
+                attacker_hp=opp_hps[opp_active],
+                hp_live~,
+                extra_live~,
               )
               own_hps[own_active] = res_hp
               if !res_immune && clears_user_hazards(mv_opp.name) {
@@ -3526,9 +3752,15 @@ pub fn team_rollout(
                 opp_hps, opp_active, opp_ranks, opp_must_recharge, opp_status, opp_wish_turns,
                 opp, own_hps, own_active, own_ranks, own_leech_seeded, own, own_megaed,
                 weather_state, weather_turns_state, field_state, field_turns_state,
-                mv_opp, res_eff, immune=res_immune,
+                mv_opp, res_eff, immune=res_immune, hp_lost=before - res_hp,
                 defender_flash_fire=own_flash_fire,
                 defender_status=own_status,
+                herb_live~,
+                attacker_consumed=opp_item_consumed,
+                defender_consumed=own_item_consumed,
+                extra_live~,
+                rng=Some(rng),
+                attacker_locked=opp_protean_locked,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -3590,6 +3822,7 @@ pub fn team_rollout(
               )
               opp_perish = opp_perish_n
               own_perish = own_perish_n
+              mc_apply_focus_energy(mv_opp, opp_crit_boost, opp_active)
               mc_thaw_target_after_secondary(own_status, own_active, mv_opp, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -3683,7 +3916,10 @@ pub fn team_rollout(
                   own_flinch,
                 )
                 if steadfast {
-                  mc_flinch_speed_boost(own_ranks, own[own_active].ability)
+                  mc_flinch_and_mirror(
+                    herb_live, own_ranks, own[own_active].ability,
+                    opp, opp_active, opp_hps, opp_ranks, opp_item_consumed,
+                  )
                 }
                 own_status[own_active] = st
                 own_attempt_acts = acts
@@ -3766,6 +4002,11 @@ pub fn team_rollout(
                 attacker_is_own=true,
                 screen_io=screen_buf,
                 hazard_io=hazard_buf,
+                atk_crit_boost=crit_boost_at(own_crit_boost, own_active),
+                def_poisoned=is_poisoned_at(opp_status, opp_active),
+                attacker_hp=own_hps[own_active],
+                hp_live~,
+                extra_live~,
               )
               opp_hps[opp_active] = res_hp
               if !res_immune && clears_user_hazards(mv_own.name) {
@@ -3785,9 +4026,15 @@ pub fn team_rollout(
                 own_hps, own_active, own_ranks, own_must_recharge, own_status, own_wish_turns,
                 own, opp_hps, opp_active, opp_ranks, opp_leech_seeded, opp, opp_megaed,
                 weather_state, weather_turns_state, field_state, field_turns_state,
-                mv_own, res_eff, immune=res_immune,
+                mv_own, res_eff, immune=res_immune, hp_lost=before - res_hp,
                 defender_flash_fire=opp_flash_fire,
                 defender_status=opp_status,
+                herb_live~,
+                attacker_consumed=own_item_consumed,
+                defender_consumed=opp_item_consumed,
+                extra_live~,
+                rng=Some(rng),
+                attacker_locked=own_protean_locked,
               )
               apply_held_item_stat_reset_pair(
                 own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -3849,6 +4096,7 @@ pub fn team_rollout(
               )
               own_perish = own_perish_n
               opp_perish = opp_perish_n
+              mc_apply_focus_energy(mv_own, own_crit_boost, own_active)
               mc_thaw_target_after_secondary(opp_status, opp_active, mv_own, !res_immune && !res_bust && res_hp < before)
               if all_ko(own_hps) {
                 return -1.0
@@ -3958,6 +4206,11 @@ pub fn team_rollout(
               attacker_is_own=true,
               screen_io=screen_buf,
                 hazard_io=hazard_buf,
+              atk_crit_boost=crit_boost_at(own_crit_boost, own_active),
+              def_poisoned=is_poisoned_at(opp_status, opp_active),
+              attacker_hp=own_hps[own_active],
+              hp_live~,
+              extra_live~,
             )
             opp_hps[opp_active] = res_hp
             if !res_immune && clears_user_hazards(mv_own.name) {
@@ -3977,9 +4230,15 @@ pub fn team_rollout(
               own_hps, own_active, own_ranks, own_must_recharge, own_status, own_wish_turns,
               own, opp_hps, opp_active, opp_ranks, opp_leech_seeded, opp, opp_megaed,
               weather_state, weather_turns_state, field_state, field_turns_state,
-              mv_own, res_eff, immune=res_immune,
+              mv_own, res_eff, immune=res_immune, hp_lost=before - res_hp,
               defender_flash_fire=opp_flash_fire,
                 defender_status=opp_status,
+              herb_live~,
+              attacker_consumed=own_item_consumed,
+              defender_consumed=opp_item_consumed,
+              extra_live~,
+              rng=Some(rng),
+              attacker_locked=own_protean_locked,
             )
             apply_held_item_stat_reset_pair(
               own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -4041,6 +4300,7 @@ pub fn team_rollout(
             )
             own_perish = own_perish_n
             opp_perish = opp_perish_n
+            mc_apply_focus_energy(mv_own, own_crit_boost, own_active)
             mc_thaw_target_after_secondary(opp_status, opp_active, mv_own, !res_immune && !res_bust && res_hp < before)
             if all_ko(own_hps) {
               return -1.0
@@ -4149,6 +4409,11 @@ pub fn team_rollout(
               attacker_is_own=false,
               screen_io=screen_buf,
                 hazard_io=hazard_buf,
+              atk_crit_boost=crit_boost_at(opp_crit_boost, opp_active),
+              def_poisoned=is_poisoned_at(own_status, own_active),
+              attacker_hp=opp_hps[opp_active],
+              hp_live~,
+              extra_live~,
             )
             own_hps[own_active] = res_hp
             if !res_immune && clears_user_hazards(mv_opp.name) {
@@ -4168,9 +4433,15 @@ pub fn team_rollout(
               opp_hps, opp_active, opp_ranks, opp_must_recharge, opp_status, opp_wish_turns,
               opp, own_hps, own_active, own_ranks, own_leech_seeded, own, own_megaed,
               weather_state, weather_turns_state, field_state, field_turns_state,
-              mv_opp, res_eff, immune=res_immune,
+              mv_opp, res_eff, immune=res_immune, hp_lost=before - res_hp,
               defender_flash_fire=own_flash_fire,
                 defender_status=own_status,
+              herb_live~,
+              attacker_consumed=opp_item_consumed,
+              defender_consumed=own_item_consumed,
+              extra_live~,
+              rng=Some(rng),
+              attacker_locked=opp_protean_locked,
             )
             apply_held_item_stat_reset_pair(
               own, own_active, own_hps, own_ranks, own_item_consumed,
@@ -4232,6 +4503,7 @@ pub fn team_rollout(
             )
             opp_perish = opp_perish_n
             own_perish = own_perish_n
+            mc_apply_focus_energy(mv_opp, opp_crit_boost, opp_active)
             mc_thaw_target_after_secondary(own_status, own_active, mv_opp, !res_immune && !res_bust && res_hp < before)
             if all_ko(own_hps) {
               return -1.0
@@ -4340,8 +4612,8 @@ pub fn team_rollout(
         // DP 側のヘルパー (`apply_sand_damage_active` / `eot_leftovers_heal` /
         // `eot_slip_active` / `add_hp_capped` / `sub_hp_floor0`) を直接呼び、
         // 二重実装の乖離リスクを排除する (= 単一ソース)。
-        let own_max = effective_hp(own[own_active])
-        let opp_max = effective_hp(opp[opp_active])
+        let own_max = combatant_max_hp(own[own_active])
+        let opp_max = combatant_max_hp(opp[opp_active])
 
         // === Step 4.1: 天候ダメ (Sand chip) ===
         apply_sand_damage_active(
@@ -4466,13 +4738,11 @@ pub fn team_rollout(
 
         // === Step 4.4: 状態異常 slip ===
         // DP 側 `eot_slip_active` を直接呼ぶ。分母も DP と同じ
-        // `status_slip_max_hp` (バトルの HP プール)。`own_max` / `opp_max`
-        // (`effective_hp`) を渡すとプールより大きい chip になり、瀕死の閾値で
-        // DP の平均ダメージと MC の 1 乱数が割れる。
+        // `combatant_max_hp` (バトルの HP プール)。
         let own_c = own[own_active]
         let (new_own_hp, new_own_st) = eot_slip_active(
           own_hps[own_active],
-          status_slip_max_hp(own_c),
+          combatant_max_hp(own_c),
           own_status[own_active],
           ability=own_c.ability,
           weather=weather_state[0],
@@ -4484,7 +4754,7 @@ pub fn team_rollout(
         let opp_c = opp[opp_active]
         let (new_opp_hp, new_opp_st) = eot_slip_active(
           opp_hps[opp_active],
-          status_slip_max_hp(opp_c),
+          combatant_max_hp(opp_c),
           opp_status[opp_active],
           ability=opp_c.ability,
           weather=weather_state[0],
@@ -4503,8 +4773,8 @@ pub fn team_rollout(
             opp_bind,
             own_hps[own_active],
             opp_hps[opp_active],
-            status_slip_max_hp(own_c),
-            status_slip_max_hp(opp_c),
+            combatant_max_hp(own_c),
+            combatant_max_hp(opp_c),
             own_c.ability,
             opp_c.ability,
             own_c.item,
@@ -4677,7 +4947,7 @@ fn all_ko(hps : Array[Int]) -> Bool {
 fn team_hp_ratio(team : Array[Combatant], hps : Array[Int]) -> Double {
   let mut total = 0.0
   for i in 0..<team.length() {
-    let max_hp = team[i].pokemon.hp
+    let max_hp = combatant_max_hp(team[i])
     if max_hp > 0 {
       let h = if hps[i] > 0 { hps[i] } else { 0 }
       total += h.to_double() / max_hp.to_double()

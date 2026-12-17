@@ -7,7 +7,7 @@
 ///
 /// When either side is currently running on mega-form stats (`me_mega` /
 /// `opp_mega`), the post-mega speed and the post-mega ability are used.
-/// Mega does not change `pokemon.hp`, which is the full-HP denominator.
+/// Mega does not change `combatant_max_hp`, which is the full-HP denominator.
 fn move_turn_sign(
   me : Combatant,
   me_ranks : Array[Int],
@@ -26,8 +26,8 @@ fn move_turn_sign(
 ) -> Int {
   let me_eff = effective_combatant(me, me_mega)
   let opp_eff = effective_combatant(opp, opp_mega)
-  let base_me = effective_speed(me_eff.pokemon.spe, me_ranks[4])
-  let base_opp = effective_speed(opp_eff.pokemon.spe, opp_ranks[4])
+  let base_me = effective_speed(combatant_speed(me_eff), me_ranks[4])
+  let base_opp = effective_speed(combatant_speed(opp_eff), opp_ranks[4])
   // ランク → スカーフ → まひ。スカーフ以外は base そのもの。
   let scarf_me = speed_after_choice_scarf(base_me, me_eff.item, me_item_consumed)
   let scarf_opp = speed_after_choice_scarf(
@@ -40,10 +40,15 @@ fn move_turn_sign(
   let eff_opp = if opp_para { scarf_opp / 2 } else { scarf_opp }
   turn_order_sign(
     me_eff,
-    effective_priority(me_eff.ability, mv_me, me_hp, me_eff.pokemon.hp),
+    effective_priority(me_eff.ability, mv_me, me_hp, combatant_max_hp(me_eff)),
     eff_me,
     opp_eff,
-    effective_priority(opp_eff.ability, mv_opp, opp_hp, opp_eff.pokemon.hp),
+    effective_priority(
+      opp_eff.ability,
+      mv_opp,
+      opp_hp,
+      combatant_max_hp(opp_eff),
+    ),
     eff_opp,
   )
 }
@@ -204,7 +209,7 @@ fn flinch_roll_deferred(
         target_mv,
         foe_ability=target_eff.ability,
         foe_hp=target_hp,
-        foe_max_hp=target_eff.pokemon.hp,
+        foe_max_hp=combatant_max_hp(target_eff),
       ) > 0
     None => false
   }
@@ -240,6 +245,27 @@ fn clear_turn_flinch(state : SwitchingGameState) -> SwitchingGameState {
 ///|
 /// ふくつのこころ: ひるみで行動を止められた側の素早さランクを +1 する (`clamp_rank_for`)。
 /// 発火条件は `flinched_outcomes` の第 3 要素 (行動前にひるみが効いた枝) に限る。
+fn ws_mirror_flinch(
+  ws : TurnWorkspace,
+  is_me : Bool,
+  before : Array[Int],
+  my_team : Array[Combatant],
+  opp_team : Array[Combatant],
+) -> TurnWorkspace {
+  let my_ranks = ws.my_ranks.copy()
+  let opp_ranks = ws.opp_ranks.copy()
+  let my_c = ws.my_item_consumed.copy()
+  let opp_c = ws.opp_item_consumed.copy()
+  let before_my = if is_me { before } else { my_ranks.copy() }
+  let before_opp = if is_me { opp_ranks.copy() } else { before }
+  copy_rises_both(
+    before_my, my_ranks, my_team, ws.my_active, ws.my_hps, my_c,
+    before_opp, opp_ranks, opp_team, ws.opp_active, ws.opp_hps, opp_c,
+  )
+  { ..ws, my_ranks, opp_ranks, my_item_consumed: my_c, opp_item_consumed: opp_c }
+}
+
+///|
 fn ws_with_flinch_speed_boost(
   ws : TurnWorkspace,
   is_me : Bool,
@@ -320,12 +346,22 @@ fn resolve_pending_attempt(
         slot,
         user_team,
       )
+      let before_rise = if steadfast && ws.stat_herb_live != 0 {
+        if is_me { ws_o.my_ranks.copy() } else { ws_o.opp_ranks.copy() }
+      } else {
+        []
+      }
       let ws_f = if steadfast {
         ws_with_flinch_speed_boost(ws_o, is_me, holder_ability)
       } else {
         ws_o
       }
-      result.push((p, ws_to_state(ws_f, bump_turn=false)))
+      let ws_h = if before_rise.length() == 0 {
+        ws_f
+      } else {
+        ws_mirror_flinch(ws_f, is_me, before_rise, my_team, opp_team)
+      }
+      result.push((p, ws_to_state(ws_h, bump_turn=false)))
     }
     return result
   }
@@ -428,6 +464,8 @@ priv struct TurnWorkspace {
   opp_status : Array[@model.StatusCondition]
   my_must_recharge : Array[Bool]
   opp_must_recharge : Array[Bool]
+  my_crit_boost : Array[Int]
+  opp_crit_boost : Array[Int]
   my_item_consumed : Array[Bool]
   opp_item_consumed : Array[Bool]
   // ばけのかわ per-slot 消費フラグ (SwitchingGameState と同構造)。ws round-trip
@@ -505,6 +543,7 @@ priv struct TurnWorkspace {
   my_traced : Array[String]
   opp_traced : Array[String]
   turn : Int
+  stat_herb_live : Int
 }
 
 ///|
@@ -523,7 +562,9 @@ fn ws_from_state(state : SwitchingGameState) -> TurnWorkspace {
     my_status: state.my_status.copy(),
     opp_status: state.opp_status.copy(),
     my_must_recharge: state.my_must_recharge.copy(),
+    my_crit_boost: state.my_crit_boost.copy(),
     opp_must_recharge: state.opp_must_recharge.copy(),
+    opp_crit_boost: state.opp_crit_boost.copy(),
     my_item_consumed: state.my_item_consumed.copy(),
     opp_item_consumed: state.opp_item_consumed.copy(),
     my_disguise_busted: state.my_disguise_busted.copy(),
@@ -579,6 +620,7 @@ fn ws_from_state(state : SwitchingGameState) -> TurnWorkspace {
     my_traced: state.my_traced.copy(),
     opp_traced: state.opp_traced.copy(),
     turn: state.turn,
+    stat_herb_live: state.stat_herb_live,
   }
 }
 
@@ -598,7 +640,9 @@ fn ws_to_state(ws : TurnWorkspace, bump_turn~ : Bool) -> SwitchingGameState {
     my_status: ws.my_status.copy(),
     opp_status: ws.opp_status.copy(),
     my_must_recharge: ws.my_must_recharge.copy(),
+    my_crit_boost: ws.my_crit_boost.copy(),
     opp_must_recharge: ws.opp_must_recharge.copy(),
+    opp_crit_boost: ws.opp_crit_boost.copy(),
     my_item_consumed: ws.my_item_consumed.copy(),
     opp_item_consumed: ws.opp_item_consumed.copy(),
     my_disguise_busted: ws.my_disguise_busted.copy(),
@@ -658,6 +702,7 @@ fn ws_to_state(ws : TurnWorkspace, bump_turn~ : Bool) -> SwitchingGameState {
     } else {
       ws.turn
     },
+    stat_herb_live: ws.stat_herb_live,
   }
 }
 
@@ -907,7 +952,7 @@ fn resolve_attacker_leg(
       foe_move,
       foe_ability=foe_eff.ability,
       foe_hp=defender_hps[defender_active],
-      foe_max_hp=foe_eff.pokemon.hp,
+      foe_max_hp=combatant_max_hp(foe_eff),
     ) {
     return [(1.0, pre_damage_state)]
   }
@@ -1089,6 +1134,16 @@ fn resolve_attacker_leg(
     atk_flash_fire~,
     def_flash_fire~,
     wall=hit_wall,
+    atk_crit_boost=crit_boost_at(
+      if attacker_is_me { ws.my_crit_boost } else { ws.opp_crit_boost },
+      attacker_active,
+    ),
+    def_poisoned=is_poisoned_at(
+      if attacker_is_me { ws.opp_status } else { ws.my_status },
+      defender_active,
+    ),
+    atk_hp=if attacker_is_me { ws.my_hps[ws.my_active] } else { ws.opp_hps[ws.opp_active] },
+    def_hp=pre_dmg_defender_hp,
   )
   let scaled = scale_two_turn_outcomes(
     outcomes_raw, attacker_move.name, ws.weather, tt_def_name,
@@ -1108,6 +1163,7 @@ fn resolve_attacker_leg(
     attacker_team~,
     defender_team=defender_team_eff,
     pre_dmg_defender_hp~,
+    extra_live=dmg_cache.extra_live,
   )
   let after_protect = if protect_quarter {
     map_protect_contact(
@@ -1324,7 +1380,9 @@ fn clone_state(
     my_status: state.my_status.copy(),
     opp_status: state.opp_status.copy(),
     my_must_recharge: state.my_must_recharge.copy(),
+    my_crit_boost: state.my_crit_boost.copy(),
     opp_must_recharge: state.opp_must_recharge.copy(),
+    opp_crit_boost: state.opp_crit_boost.copy(),
     my_item_consumed: state.my_item_consumed.copy(),
     opp_item_consumed: state.opp_item_consumed.copy(),
     my_disguise_busted: state.my_disguise_busted.copy(),
@@ -1380,6 +1438,7 @@ fn clone_state(
     my_traced: state.my_traced.copy(),
     opp_traced: state.opp_traced.copy(),
     turn: state.turn + turn_delta,
+    stat_herb_live: state.stat_herb_live,
   }
 }
 
@@ -1502,7 +1561,7 @@ fn apply_intimidate_entry(
 
 ///|
 /// 再生力の DP 配線。出ていく slot の mega 後実効特性で判定し、最大 HP は
-/// `pokemon.hp`（メガは HP を変えない。HP プールの上限）。ひんし・非再生力は
+/// `combatant_max_hp`（メガは HP を変えない。HP プールの上限）。ひんし・非再生力は
 /// helper 内で no-op。登場時いかくより前（switch-out → switch-in）に呼ぶ。
 fn apply_regenerator_switch_out(
   team : Array[Combatant],
@@ -1515,7 +1574,7 @@ fn apply_regenerator_switch_out(
   }
   let is_mega = slot < megaed.length() && megaed[slot]
   let eff = effective_combatant(team[slot], is_mega)
-  apply_regenerator_on_switch_out(eff.ability, hps, slot, eff.pokemon.hp)
+  apply_regenerator_on_switch_out(eff.ability, hps, slot, combatant_max_hp(eff))
 }
 
 ///|
@@ -1558,6 +1617,8 @@ pub fn transition_with_cache(
   let opp_status_new = state.opp_status.copy()
   let my_must_recharge_new = state.my_must_recharge.copy()
   let opp_must_recharge_new = state.opp_must_recharge.copy()
+  let my_crit_boost_new = state.my_crit_boost.copy()
+  let opp_crit_boost_new = state.opp_crit_boost.copy()
   let my_item_consumed_new = state.my_item_consumed.copy()
   let opp_item_consumed_new = state.opp_item_consumed.copy()
   let my_moves_used_new = state.my_moves_used.copy()
@@ -1625,6 +1686,8 @@ pub fn transition_with_cache(
   // どくびしの吸収だけ層が減る。0 のままなら下のリテラルは従来と同じ値。
   let mut my_toxic_now = state.my_toxic
   let mut opp_toxic_now = state.opp_toxic
+  let mut before_my_entry : Array[Int] = []
+  let mut before_opp_entry : Array[Int] = []
   match (my_core, opp_core) {
     (Switch(i), Switch(j)) => {
       my_active_new = i
@@ -1633,6 +1696,10 @@ pub fn transition_with_cache(
       for k in 0..<5 {
         my_ranks_new[k] = 0
         opp_ranks_new[k] = 0
+      }
+      if state.stat_herb_live != 0 {
+        before_my_entry = my_ranks_new.copy()
+        before_opp_entry = opp_ranks_new.copy()
       }
       my_status_new[state.my_active] = reset_toxic_counter_on_switch(
         my_status_new[state.my_active],
@@ -1653,7 +1720,9 @@ pub fn transition_with_cache(
       }
       // もらいび状態は出ていく slot で消える (volatile)。メガでは消さない。
       clear_flash_fire_slot(my_flash_fire_new, state.my_active)
+      clear_crit_boost_slot(my_crit_boost_new, state.my_active)
       clear_flash_fire_slot(opp_flash_fire_new, state.opp_active)
+      clear_crit_boost_slot(opp_crit_boost_new, state.opp_active)
       // Stage 4: switched-out slot の Protean/Libero ロックを解除。再登場時に
       // 未発動 ("") へ戻すことで新しいタイプで再発動できる。leech_seeded と
       // 同じ境界ガード・同じ index で出ていくスロットをリセットする。
@@ -1736,6 +1805,10 @@ pub fn transition_with_cache(
       for k in 0..<5 {
         my_ranks_new[k] = 0
       }
+      if state.stat_herb_live != 0 {
+        before_my_entry = my_ranks_new.copy()
+        before_opp_entry = opp_ranks_new.copy()
+      }
       my_status_new[state.my_active] = reset_toxic_counter_on_switch(
         my_status_new[state.my_active],
       )
@@ -1745,6 +1818,7 @@ pub fn transition_with_cache(
         my_leech_seeded_new[state.my_active] = false
       }
       clear_flash_fire_slot(my_flash_fire_new, state.my_active)
+      clear_crit_boost_slot(my_crit_boost_new, state.my_active)
       // Stage 4: switched-out my slot の Protean/Libero ロックを解除。
       if state.my_active < my_protean_locked_new.length() {
         my_protean_locked_new[state.my_active] = ""
@@ -1793,6 +1867,10 @@ pub fn transition_with_cache(
       for k in 0..<5 {
         opp_ranks_new[k] = 0
       }
+      if state.stat_herb_live != 0 {
+        before_my_entry = my_ranks_new.copy()
+        before_opp_entry = opp_ranks_new.copy()
+      }
       opp_status_new[state.opp_active] = reset_toxic_counter_on_switch(
         opp_status_new[state.opp_active],
       )
@@ -1802,6 +1880,7 @@ pub fn transition_with_cache(
         opp_leech_seeded_new[state.opp_active] = false
       }
       clear_flash_fire_slot(opp_flash_fire_new, state.opp_active)
+      clear_crit_boost_slot(opp_crit_boost_new, state.opp_active)
       // Stage 4: switched-out opp slot の Protean/Libero ロックを解除。
       if state.opp_active < opp_protean_locked_new.length() {
         opp_protean_locked_new[state.opp_active] = ""
@@ -1949,7 +2028,8 @@ pub fn transition_with_cache(
       let my_i = my_item_consumed_new.copy()
       let opp_i = opp_item_consumed_new.copy()
       install_trace_snap(snap, my_r, opp_r, my_t, opp_t)
-      apply_held_item_stat_reset_pair(
+      settle_pair_herbs(
+        state.stat_herb_live, before_my_entry, before_opp_entry,
         my_team_base, my_active_new, my_h, my_r, my_i,
         opp_team_base, opp_active_new, opp_h, opp_r, opp_i,
       )
@@ -1969,7 +2049,9 @@ pub fn transition_with_cache(
           my_status: my_status_new,
           opp_status: opp_status_new,
           my_must_recharge: my_must_recharge_new,
+          my_crit_boost: my_crit_boost_new,
           opp_must_recharge: opp_must_recharge_new,
+          opp_crit_boost: opp_crit_boost_new,
           my_item_consumed: my_i,
           opp_item_consumed: opp_i,
           my_disguise_busted: state.my_disguise_busted.copy(),
@@ -2025,6 +2107,7 @@ pub fn transition_with_cache(
           my_traced: my_t,
           opp_traced: opp_t,
           turn: state.turn + 1,
+          stat_herb_live: state.stat_herb_live,
         },
       ))
     }
@@ -2036,7 +2119,8 @@ pub fn transition_with_cache(
   opp_team = overlay_traced_team(opp_team_base, opp_traced_new, opp_megaed_new)
   // しろいハーブ: 登場時いかく (Switch arm 内) の直後に両 active を判定する。登場した
   // 個体は技より前に判定されるので、いかく で下がった能力はこのターンの技に効く前に解除される。
-  apply_held_item_stat_reset_pair(
+  settle_pair_herbs(
+    state.stat_herb_live, before_my_entry, before_opp_entry,
     my_team, my_active_new, my_hps_new, my_ranks_new, my_item_consumed_new,
     opp_team, opp_active_new, opp_hps_new, opp_ranks_new, opp_item_consumed_new,
   )
@@ -2054,7 +2138,9 @@ pub fn transition_with_cache(
     my_status: my_status_new,
     opp_status: opp_status_new,
     my_must_recharge: my_must_recharge_new,
+    my_crit_boost: my_crit_boost_new,
     opp_must_recharge: opp_must_recharge_new,
+    opp_crit_boost: opp_crit_boost_new,
     my_item_consumed: my_item_consumed_new,
     opp_item_consumed: opp_item_consumed_new,
     // ばけのかわ: transition では剥がれ状態を書き換えず、そのまま持ち越す
@@ -2113,6 +2199,7 @@ pub fn transition_with_cache(
     my_traced: my_traced_new,
     opp_traced: opp_traced_new,
     turn: state.turn + 1,
+    stat_herb_live: state.stat_herb_live,
   }
   // fresh はターン開始値から決める。途中のコピーが落としてもここで上書きする。
   settle_fresh_outcomes(
@@ -2281,6 +2368,13 @@ pub fn transition_with_cache(
           )
         None => ()
       }
+      match focus_energy_or_none(base_state, attacker_is_me, attacker_slot, used_move) {
+        Some(outs) =>
+          return settle_fresh_outcomes(
+            outs, state.my_fresh, state.opp_fresh, my_action, opp_action,
+          )
+        None => ()
+      }
       let attacker_burn = if attacker_is_me {
         is_burned(state.my_status[state.my_active])
       } else {
@@ -2352,6 +2446,20 @@ pub fn transition_with_cache(
         def_disguise_intact~,
         atk_flash_fire~,
         def_flash_fire~,
+        atk_crit_boost=crit_boost_at(
+          if attacker_is_me { base_state.my_crit_boost } else { base_state.opp_crit_boost },
+          attacker_slot,
+        ),
+        def_poisoned=is_poisoned_at(
+          if attacker_is_me { base_state.opp_status } else { base_state.my_status },
+          target_slot,
+        ),
+        atk_hp=if attacker_is_me {
+          base_state.my_hps[attacker_slot]
+        } else {
+          base_state.opp_hps[attacker_slot]
+        },
+        def_hp=pre_dmg_defender_hp,
       )
       apply_damage_variants_fanout(
         base_state,
@@ -2368,6 +2476,7 @@ pub fn transition_with_cache(
         attacker_team~,
         defender_team=defender_team_eff,
         pre_dmg_defender_hp~,
+        extra_live=dmg_cache.extra_live,
       )
     }
   },
@@ -2573,7 +2682,9 @@ fn pass_turn_state(
     my_status,
     opp_status,
     my_must_recharge: state.my_must_recharge.copy(),
+    my_crit_boost: state.my_crit_boost.copy(),
     opp_must_recharge: state.opp_must_recharge.copy(),
+    opp_crit_boost: state.opp_crit_boost.copy(),
     my_item_consumed: state.my_item_consumed.copy(),
     opp_item_consumed: state.opp_item_consumed.copy(),
     my_disguise_busted: state.my_disguise_busted.copy(),
@@ -2629,6 +2740,7 @@ fn pass_turn_state(
     my_traced: state.my_traced.copy(),
     opp_traced: state.opp_traced.copy(),
     turn: state.turn + 1,
+    stat_herb_live: state.stat_herb_live,
   }
 }
 
@@ -2886,7 +2998,9 @@ pub fn attempt_turn_with_cache(
           oa.post_status,
         ),
         my_must_recharge: state.my_must_recharge,
+        my_crit_boost: state.my_crit_boost.copy(),
         opp_must_recharge: state.opp_must_recharge,
+        opp_crit_boost: state.opp_crit_boost.copy(),
         my_item_consumed: state.my_item_consumed,
         opp_item_consumed: state.opp_item_consumed,
         my_disguise_busted: state.my_disguise_busted,
@@ -2942,6 +3056,7 @@ pub fn attempt_turn_with_cache(
         my_traced: state.my_traced,
         opp_traced: state.opp_traced,
         turn: state.turn,
+        stat_herb_live: state.stat_herb_live,
       }
       // メガ進化はターン頭に起きる。両者行動の枝は transition_with_cache が適用するので
       // そのまま渡し、それ以外の枝 (非行動側の Mega を含む) は先に `turn_start_mega` で適用する。
@@ -3233,6 +3348,8 @@ fn partial_act_outcomes(
   let opp_megaed = state.opp_megaed.copy()
   let my_must_recharge = state.my_must_recharge.copy()
   let opp_must_recharge = state.opp_must_recharge.copy()
+  let my_crit_boost = state.my_crit_boost.copy()
+  let opp_crit_boost = state.opp_crit_boost.copy()
   let my_item_consumed = state.my_item_consumed.copy()
   let opp_item_consumed = state.opp_item_consumed.copy()
   let my_moves_used = state.my_moves_used.copy()
@@ -3262,11 +3379,17 @@ fn partial_act_outcomes(
   let mut pre_dmg_defender_hp : Int = 0
   let mut my_toxic_now = state.my_toxic
   let mut opp_toxic_now = state.opp_toxic
+  let mut before_my_entry : Array[Int] = []
+  let mut before_opp_entry : Array[Int] = []
   match (me_is_actor, core) {
     (true, Switch(i)) => {
       my_active = i
       for k in 0..<5 {
         my_ranks[k] = 0
+      }
+      if state.stat_herb_live != 0 {
+        before_my_entry = my_ranks.copy()
+        before_opp_entry = opp_ranks.copy()
       }
       my_status_copy[state.my_active] = reset_toxic_counter_on_switch(
         my_status_copy[state.my_active],
@@ -3276,6 +3399,7 @@ fn partial_act_outcomes(
         my_protean_locked[state.my_active] = ""
       }
       clear_flash_fire_slot(my_flash_fire, state.my_active)
+      clear_crit_boost_slot(my_crit_boost, state.my_active)
       clear_traced_slot(my_traced, state.my_active)
       // 再生力: 自分の出ていく slot。相手が skip でも交代で回復する。
       apply_regenerator_switch_out(
@@ -3310,6 +3434,10 @@ fn partial_act_outcomes(
       for k in 0..<5 {
         opp_ranks[k] = 0
       }
+      if state.stat_herb_live != 0 {
+        before_my_entry = my_ranks.copy()
+        before_opp_entry = opp_ranks.copy()
+      }
       opp_status_copy[state.opp_active] = reset_toxic_counter_on_switch(
         opp_status_copy[state.opp_active],
       )
@@ -3318,6 +3446,7 @@ fn partial_act_outcomes(
         opp_protean_locked[state.opp_active] = ""
       }
       clear_flash_fire_slot(opp_flash_fire, state.opp_active)
+      clear_crit_boost_slot(opp_crit_boost, state.opp_active)
       clear_traced_slot(opp_traced, state.opp_active)
       // 再生力: 相手の出ていく slot。自分が skip でも交代で回復する。
       apply_regenerator_switch_out(
@@ -3389,7 +3518,8 @@ fn partial_act_outcomes(
   opp_team = overlay_traced_team(opp_team_base, opp_traced, opp_megaed)
   // しろいハーブ: 登場時いかく / メガ進化の直後に両 active を判定する (transition_with_cache
   // と同じ位置。ここでは技は撃たれないので、登場・メガの後で判定すれば各判定点を覆う)。
-  apply_held_item_stat_reset_pair(
+  settle_pair_herbs(
+    state.stat_herb_live, before_my_entry, before_opp_entry,
     my_team, my_active, my_hps, my_ranks, my_item_consumed,
     opp_team, opp_active, opp_hps, opp_ranks, opp_item_consumed,
   )
@@ -3408,6 +3538,8 @@ fn partial_act_outcomes(
     opp_status: opp_status_copy,
     my_must_recharge,
     opp_must_recharge,
+    my_crit_boost,
+    opp_crit_boost,
     my_item_consumed,
     opp_item_consumed,
     // ばけのかわ: partial-act でも剥がれ状態は書き換えず持ち越す。bust 書き込み
@@ -3465,6 +3597,7 @@ fn partial_act_outcomes(
     my_traced,
     opp_traced,
     turn: state.turn + 1,
+    stat_herb_live: state.stat_herb_live,
   }
   match attack_event {
     None => [(1.0, base_state)]
@@ -3587,7 +3720,7 @@ fn partial_act_outcomes(
           foe_move,
           foe_ability=foe_eff.ability,
           foe_hp=foe_hp_partial,
-          foe_max_hp=foe_eff.pokemon.hp,
+          foe_max_hp=combatant_max_hp(foe_eff),
         ) {
         return [(1.0, base_state)]
       }
@@ -3614,6 +3747,10 @@ fn partial_act_outcomes(
         used_move,
         charged_vanish_name(def_team_tt, target_slot, def_lock_tt),
       ) {
+        Some(outs) => return outs
+        None => ()
+      }
+      match focus_energy_or_none(base_state, attacker_is_me, attacker_slot, used_move) {
         Some(outs) => return outs
         None => ()
       }
@@ -3688,6 +3825,20 @@ fn partial_act_outcomes(
         def_disguise_intact~,
         atk_flash_fire~,
         def_flash_fire~,
+        atk_crit_boost=crit_boost_at(
+          if attacker_is_me { base_state.my_crit_boost } else { base_state.opp_crit_boost },
+          attacker_slot,
+        ),
+        def_poisoned=is_poisoned_at(
+          if attacker_is_me { base_state.opp_status } else { base_state.my_status },
+          target_slot,
+        ),
+        atk_hp=if attacker_is_me {
+          base_state.my_hps[attacker_slot]
+        } else {
+          base_state.opp_hps[attacker_slot]
+        },
+        def_hp=pre_dmg_defender_hp,
       )
       apply_damage_variants_fanout(
         base_state,
@@ -3704,6 +3855,7 @@ fn partial_act_outcomes(
         attacker_team~,
         defender_team=defender_team_eff,
         pre_dmg_defender_hp~,
+        extra_live=dmg_cache.extra_live,
       )
     }
   }
@@ -3747,10 +3899,9 @@ fn clear_consumed_recharge(
 const VALUE_SADDLE_TOL : Double = 1.0e-10
 
 ///|
-/// Tolerance for the β-cutoff in `value`: when the running pure-maximin lower
-/// bound strictly exceeds `beta`, the remaining rows can be skipped because
-/// the caller only cares about values ≤ β. The ε margin prevents premature
-/// cutoff from floating-point noise when the bound exactly equals β.
+/// Tolerance for the β- and α-cutoffs in `value`: the β-cutoff fires when the
+/// running pure-maximin lower bound reaches `beta - ε`, and the α-cutoff when
+/// the pure-minimax upper bound falls to `alpha + ε`.
 const VALUE_PRUNE_EPS : Double = 1.0e-12
 
 ///|
@@ -3827,18 +3978,23 @@ fn dp_profile_add(counter : Ref[Int]) -> Unit {
 /// ## αβ-pruning semantics
 ///
 /// `alpha` / `beta` bracket the range of values the caller cares about:
-/// `alpha ≤ v ≤ beta`. If the caller determines (via pure-strategy pre-probes
-/// from its own partially-filled matrix) that values outside `[alpha, beta]`
-/// are acceptable as bounded substitutes, `value` may short-circuit and return
-/// an upper bound ≥ β instead of the exact Nash value. The recursion in this
-/// implementation is **conservative**: it only prunes at the current node and
-/// always calls children with the full range `(-1.0, +1.0)`, so children
-/// return exact values and the top-level result is bit-exact against the
-/// unpruned reference implementation.
+/// `alpha ≤ v ≤ beta`. Both bounds are used, and in either cutoff `value`
+/// returns a bound instead of the exact Nash value and does not cache it:
 ///
-/// The `alpha` parameter is accepted for forward compatibility with a
-/// symmetric α-cutoff (which would require iterating columns before rows); it
-/// is currently unused.
+/// - β-cutoff: while filling rows, `value` keeps the pure-maximin lower bound
+///   `lower = max_i min_j A[i][j]` (Nash ≥ `lower`). Once
+///   `lower ≥ beta - VALUE_PRUNE_EPS`, it skips the remaining rows and returns
+///   `lower`, a lower bound on the Nash value.
+/// - α-cutoff: after all rows are filled, it computes the pure-minimax upper
+///   bound `upper = min_j max_i A[i][j]` (Nash ≤ `upper`). If
+///   `upper ≤ alpha + VALUE_PRUNE_EPS`, it skips the LP and returns `upper`,
+///   an upper bound on the Nash value.
+///
+/// The recursion is **conservative**: it only prunes at the current node and
+/// always calls children with the full range `(-1.0, +1.0)`. Payoffs lie in
+/// `[-1, +1]`, so with that range a cutoff fires only when the bound is
+/// within `VALUE_PRUNE_EPS` of ±1, and the returned bound is within that
+/// margin of the exact value.
 pub fn value(
   state : SwitchingGameState,
   my_team : Array[Combatant],
@@ -4112,10 +4268,10 @@ pub fn switching_game_winrate_stats(
   let my_hps = Array::make(my_team.length(), 0)
   let opp_hps = Array::make(opp_team.length(), 0)
   for i in 0..<my_team.length() {
-    my_hps[i] = my_team[i].pokemon.hp
+    my_hps[i] = combatant_max_hp(my_team[i])
   }
   for i in 0..<opp_team.length() {
-    opp_hps[i] = opp_team[i].pokemon.hp
+    opp_hps[i] = combatant_max_hp(opp_team[i])
   }
   let state : SwitchingGameState = {
     my_active: 0,
@@ -4131,7 +4287,9 @@ pub fn switching_game_winrate_stats(
     my_status: zero_status(my_team.length()),
     opp_status: zero_status(opp_team.length()),
     my_must_recharge: Array::make(my_team.length(), false),
+    my_crit_boost: Array::make(my_team.length(), 0),
     opp_must_recharge: Array::make(opp_team.length(), false),
+    opp_crit_boost: Array::make(opp_team.length(), 0),
     my_item_consumed: Array::make(my_team.length(), false),
     opp_item_consumed: Array::make(opp_team.length(), false),
     my_disguise_busted: Array::make(my_team.length(), false),
@@ -4188,10 +4346,13 @@ pub fn switching_game_winrate_stats(
     my_traced: Array::make(my_team.length(), ""),
     opp_traced: Array::make(opp_team.length(), ""),
     turn: 0,
+    stat_herb_live: roster_stat_herb_live(my_team, opp_team),
   }
   // 登場時いかく: 先発 lead 同士 (双方 slot 0、megaed 全 false)。再帰前なので
   // state の rank 配列を直接 mutate してよい。どちらもトレースでないときは
   // 下の 2 呼び出しが従来どおり自分→相手の順。
+  let before_my_lead = stage_snapshot(state.stat_herb_live, state.my_ranks)
+  let before_opp_lead = stage_snapshot(state.stat_herb_live, state.opp_ranks)
   match resolve_trace_entries(
     my_team, 0, state.my_megaed, state.my_status, state.my_ranks, state.my_traced,
     opp_team, 0, state.opp_megaed, state.opp_status, state.opp_ranks, state.opp_traced,
@@ -4211,6 +4372,7 @@ pub fn switching_game_winrate_stats(
         let cache : @hashmap.HashMap[SwitchingGameState, Double] = @hashmap.HashMap([])
         let stats = new_stats_with_progress(progress, dp_log_every)
         let dmg_cache = new_damage_cache(disk~)
+        arm_v130_cache(dmg_cache, my_team, opp_team)
         let mut v = 0.0
         for snap in snaps {
           let my_ranks = state.my_ranks.copy()
@@ -4222,7 +4384,8 @@ pub fn switching_game_winrate_stats(
           let my_item = state.my_item_consumed.copy()
           let opp_item = state.opp_item_consumed.copy()
           install_trace_snap(snap, my_ranks, opp_ranks, my_traced, opp_traced)
-          apply_held_item_stat_reset_pair(
+          settle_pair_herbs(
+            state.stat_herb_live, before_my_lead, before_opp_lead,
             my_team, 0, my_hps, my_ranks, my_item,
             opp_team, 0, opp_hps, opp_ranks, opp_item,
           )
@@ -4250,13 +4413,15 @@ pub fn switching_game_winrate_stats(
       }
   }
   // しろいハーブ: 先発の登場時いかく直後に両 lead を判定する (rank 配列は state 直書き)。
-  apply_held_item_stat_reset_pair(
+  settle_pair_herbs(
+    state.stat_herb_live, before_my_lead, before_opp_lead,
     my_team, 0, state.my_hps, state.my_ranks, state.my_item_consumed,
     opp_team, 0, state.opp_hps, state.opp_ranks, state.opp_item_consumed,
   )
   let cache : @hashmap.HashMap[SwitchingGameState, Double] = @hashmap.HashMap([])
   let stats = new_stats_with_progress(progress, dp_log_every)
   let dmg_cache = new_damage_cache(disk~)
+  arm_v130_cache(dmg_cache, my_team, opp_team)
   let v = value(state, my_team, opp_team, turn_limit, cache, stats, dmg_cache)
   stats.cached_states = cache.length()
   (v, stats, dmg_cache)

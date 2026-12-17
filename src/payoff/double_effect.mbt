@@ -13,7 +13,8 @@
 /// `flinch_chance_vs_choice` / `fake_out_fails` / `first_impression_fails` /
 /// `flinched_outcomes` / `flinch_blocked_by_ability` を使う。
 /// ふくつのこころはひるみが行動を止めたときだけ素早さ +1。
-/// ちからずくはひるみを外し、能力変化は残す（シングルの `secondary_gated_move`）。
+/// ちからずくはひるみを外す。相手への確定能力低下 (対象 1) も追加効果として外す（`opp_drop_secondary_gated`、
+/// シングルと同じ SSoT）。自分への能力変化は残す。
 ///
 /// 能力変化は `stat_effects` の確定効果だけ。DB に chance は無く、
 /// 段階は 0..4（攻撃・防御・特攻・特防・素早さ）。命中・回避は足さない。
@@ -194,51 +195,27 @@ fn move_for_target(mv : @model.Move, target : Int) -> @model.Move {
 }
 
 ///|
-fn effects_covered_by(keeper : @model.Move, dropped : @model.Move) -> Bool {
-  if dropped.confusion_chance > keeper.confusion_chance {
-    return false
-  }
-  if dropped.name == "メロメロ" && keeper.name != "メロメロ" {
-    return false
-  }
-  if dropped.flinch_chance > keeper.flinch_chance {
-    return false
-  }
-  let n = dropped.stat_effects.length()
-  if n == 0 {
-    return true
-  }
-  if n != keeper.stat_effects.length() {
-    return false
-  }
-  for i in 0..<n {
-    let x = dropped.stat_effects[i]
-    let y = keeper.stat_effects[i]
-    if x.stat != y.stat || x.delta != y.delta || x.target != y.target {
-      return false
-    }
-  }
-  true
-}
-
-///|
 fn apply_flinch_result(
   state : DoubleFieldHp,
   origin : @doubles.DoubleSlot,
   mon : Combatant,
   st : @model.StatusCondition,
   fire : Bool,
+  my : Array[Combatant],
+  opp : Array[Combatant],
 ) -> Unit {
   set_status(state, origin, st)
   if !fire || !ability_flinch_speed_boost(mon.ability) {
     return
   }
   let i = slot_index(origin)
+  let before = rank_before(state, i)
   let ranks = read_ranks(state, i)
   if ranks.length() > 4 {
     ranks[4] = clamp_rank_for(mon.ability, ranks[4] + 1)
     write_ranks(state, i, ranks)
   }
+  settle_double_slot(state, i, before, my, opp)
 }
 
 ///|
@@ -263,7 +240,7 @@ fn stop_for_flinch(
   if outs.length() <= 1 {
     if outs.length() == 1 {
       let (_, st, fire) = outs[0]
-      apply_flinch_result(state, origin, mon, st, fire)
+      apply_flinch_result(state, origin, mon, st, fire, my, opp)
     }
     return turn_after(
       cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
@@ -273,7 +250,7 @@ fn stop_for_flinch(
   for o in outs {
     let (prob, st, fire) = o
     let branch = copy_field(state)
-    apply_flinch_result(branch, origin, mon, st, fire)
+    apply_flinch_result(branch, origin, mon, st, fire, my, opp)
     acc = acc +
       prob *
       turn_after(
@@ -322,7 +299,7 @@ fn sample_flinch_stop(
     st = last_st
     fire = last_fire
   }
-  apply_flinch_result(state, origin, mon, st, fire)
+  apply_flinch_result(state, origin, mon, st, fire, my, opp)
 }
 
 ///|
@@ -356,7 +333,7 @@ fn double_move_fails(
           move_chosen_on(state, actors, slot, my, opp),
           foe_ability=foe.ability,
           foe_hp=hp_at(state, slot),
-          foe_max_hp=foe.pokemon.hp,
+          foe_max_hp=combatant_max_hp(foe),
         )
       }
     _ => true
@@ -388,8 +365,10 @@ fn apply_self_stats(
       if hp_at(state, origin) <= 0 {
         return
       }
+      let idx = slot_index(origin)
+      let before = rank_before(state, idx)
       let mon = battle_mon(state, actor.is_me, actor.squad, my, opp)
-      let ranks = read_ranks(state, slot_index(origin))
+      let ranks = read_ranks(state, idx)
       let dummy = Array::make(5, 0)
       apply_stat_effects(
         ranks,
@@ -399,7 +378,8 @@ fn apply_self_stats(
         attacker_ability=mon.ability,
         defender_ability="",
       )
-      write_ranks(state, slot_index(origin), ranks)
+      write_ranks(state, idx, ranks)
+      settle_double_slot(state, idx, before, my, opp)
     }
   }
 }
@@ -426,7 +406,13 @@ fn apply_struck_stats(
     return
   }
   let idx = slot_index(target)
+  let before = rank_before(state, idx)
   let seen = defender_for_mold_breaker(atk, def)
+  // 相手への確定能力低下は追加効果: ちからずく / りんぷん / HP 減少なしで落とす (DP / MC と同じ SSoT)。
+  let opp_mv = opp_drop_secondary_gated(mv, lost, atk.ability, seen.ability)
+  if !has_effect_target(opp_mv, 1) {
+    return
+  }
   if flower_veil_blocks(state, idx, seen, my, opp) {
     return
   }
@@ -436,13 +422,14 @@ fn apply_struck_stats(
     self_ranks,
     opp_ranks,
     true,
-    move_for_target(mv, 1),
+    move_for_target(opp_mv, 1),
     attacker_ability=atk.ability,
     defender_ability=seen.ability,
     defender_type1=seen.pokemon.type1,
     defender_type2=seen.pokemon.type2,
   )
   write_ranks(state, idx, opp_ranks)
+  settle_double_slot(state, idx, before, my, opp)
 }
 
 ///|
@@ -482,7 +469,7 @@ fn flinch_p_now(
     move_chosen_on(state, actors, target, my, opp),
     foe_ability=def.ability,
     foe_hp=hp_at(state, target),
-    foe_max_hp=def.pokemon.hp,
+    foe_max_hp=combatant_max_hp(def),
   )
   if chance <= 0 {
     return 0.0
@@ -498,7 +485,9 @@ fn flinch_p_now(
   }
   let stage = stage_for_move(boosted, read_ranks(state, slot_index(origin)))
   let burned = is_burned(status_at(state, origin))
-  let p = parts_for(cache, state, atk, def, boosted, stage, burned).flinch_p
+  let p = parts_for(
+    cache, state, atk, def, boosted, stage, burned, atk_slot=slot_index(origin),
+  ).flinch_p
   if p <= 0.0 {
     0.0
   } else if p >= 1.0 {
@@ -575,7 +564,7 @@ fn land_with_effects(
   def : Combatant,
   lost : Int,
 ) -> Double {
-  let go = fn(s : DoubleFieldHp) -> Double {
+  let go0 = fn(s : DoubleFieldHp) -> Double {
     let proceed = fn(t : DoubleFieldHp) -> Double {
       apply_struck_stats(t, actors[actor_idx], target, mv, atk, def, lost, my, opp)
       branch_flinch(
@@ -589,6 +578,16 @@ fn land_with_effects(
       branch_double_volatiles(
         s, actors, actor_idx, target, mv, atk, def, lost, my, opp,
         branch_secondary, cache, proceed,
+      )
+    }
+  }
+  let go = fn(s : DoubleFieldHp) -> Double {
+    if s.bind_live == 0 && s.stat_live == 0 {
+      go0(s)
+    } else {
+      branch_bind_stat(
+        s, actors[actor_idx], target, mv, atk, def, lost, my, opp,
+        branch_secondary, go0,
       )
     }
   }
@@ -692,6 +691,7 @@ fn rollout_connected_effects(
     )
   }
   apply_struck_stats(state, actor, target, mv, atk, def, lost, my, opp)
+  sample_bind_stat(state, actor, target, mv, atk, def, lost, rng, my, opp)
   let fp = flinch_p_now(
     cache, state, actors, actor_idx, target, mv, atk, def, lost, my, opp,
   )

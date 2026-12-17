@@ -1180,6 +1180,7 @@ pub fn compute_select_with_team_model(
           progress~,
           child_progress_mode~,
           child_progress_every~,
+          nash_config~,
         ) catch {
           err => raise InnerError(@debug.to_string(err))
         }
@@ -1199,6 +1200,7 @@ pub fn compute_select_with_team_model(
           dp_log_every~,
           my_fresh~,
           opp_fresh~,
+          nash_config~,
         ) catch {
           err => raise InnerError(@debug.to_string(err))
         }
@@ -1556,6 +1558,42 @@ fn parse_double_move_targets(
     team_move_targets(team_json, "team", table),
     team_move_targets(opp_json, "opponent", table),
   )
+}
+
+///|
+/// `pkdx select` が champions.db の items で名前を確かめる持ち物。`stat_system` が
+/// champions (既定) のときだけ、`team` / `opponent` の各体の空でない `item` を
+/// (`team[i].item` の形の場所, 名前) で返す。形の誤りはここでは見ず、空を返して
+/// `run_select` のエラーに任せる。
+pub fn select_item_refs(input_json : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let root = @json.parse(input_json) catch { _ => return out }
+  let obj = match root {
+    Object(m) => m
+    _ => return out
+  }
+  match obj.get("stat_system") {
+    Some(String("champions" | "Champions")) | None => ()
+    _ => return out
+  }
+  for side in ["team", "opponent"] {
+    let members = match obj.get(side) {
+      Some(Array(a)) => a
+      _ => continue
+    }
+    for i, member in members {
+      match member {
+        Object(m) =>
+          match m.get("item") {
+            Some(String(name)) if name.length() > 0 =>
+              out.push((side + "[" + i.to_string() + "].item", name))
+            _ => ()
+          }
+        _ => ()
+      }
+    }
+  }
+  out
 }
 
 ///|

@@ -133,7 +133,7 @@ CLI のデフォルト実数値は **攻防非対称** (攻撃側 SP=32/EV=252 +
 ```bash
 $PKDX damage "<攻撃側名>" "<防御側名>" "<技名>" \
   [--version <ver>] \                    # champions を指定可能
-  [--regulation <reg>] \                # M-C 等（champions 時のみ有効）
+  [--regulation <reg>] \                # M-D 等（champions 時のみ有効）
   [--atk-ability <name>] [--def-ability <name>] \
   [--atk-item <name>] [--def-item <name>] \
   [--weather <type>] [--field <type>] \
@@ -153,13 +153,15 @@ $PKDX damage "<攻撃側名>" "<防御側名>" "<技名>" \
 
 「なし」が選択された修飾子はオプションを省略する。
 
+`--version champions` では `--atk-item` / `--def-item` / `--incoming-atk-item` の名前を champions.db の `items` と照合し、無い名前はエラーになる（候補と一覧の引き方を表示する）。空のままなら持ち物なし。
+
 ### rev2 オプションの意味
 
 | フラグ | 意味 | 受け入れる値 (ja / en 両対応) | 用途 |
 |--------|------|-------------------------------|------|
 | `--wall <kind>` | 防御側の壁 | `reflect` / `リフレクター`, `light-screen` / `ひかりのかべ`, `aurora-veil` / `オーロラベール` | 壁込みダメ計 (0.5x / ダブルは 0.667x) |
 | `--pierce-screen` | 壁貫通 move | bool flag | かわらわり / サイコファング等 |
-| `--atk-status <name>` | 攻撃側状態異常 | `burn` / `やけど`, `paralyze` / `まひ`, `poison` / `どく`, `badpoison` / `もうどく`, `sleep` / `ねむり` | からげんき威力 2x 判定用 (まひ/やけど/どく/もうどく で発動) |
+| `--atk-status <name>` | 攻撃側状態異常 | `burn` / `やけど`, `paralyze` / `まひ`, `poison` / `どく`, `badpoison` / `もうどく`, `sleep` / `ねむり`, `freeze` / `こおり`, `drowsy` / `あくび` | からげんきはまひ・やけど・どく・もうどくで威力2倍。Champions では `--atk-ability どくぼうそう` はどく・もうどくで物理技の威力2倍、`--atk-ability こんじょう` はあくび以外の状態異常で攻撃1.5倍 |
 | `--def-status <name>` | 防御側状態異常 | 同上 | たたりめ威力 2x 判定用 |
 | `--atk-rank-up-count <n>` | 攻撃側ランクアップ累積段数 | `0..6` | アシストパワー威力 = 20 + 20×n |
 | `--def-rank-up-count <n>` | 防御側ランクアップ累積段数 | `0..6` | つけあがる威力 = 20 + 20×n |

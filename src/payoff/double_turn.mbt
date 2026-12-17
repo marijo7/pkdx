@@ -4,9 +4,10 @@
 ///
 /// 解決順: 交代を先に行い、その後に技を優先度の高い順、同優先度は素早さの速い順。
 /// 優先度はターン開始時の `effective_priority`（いたずらごころ / はやてのつばさ）。
-/// 素早さは `effective_speed` に未消費のこだわりスカーフを掛け、まひならさらに
-/// 1/2 する。メガシンカは交代のあと、いかくとこの値を読む前に確定する
-/// （`double_mega.mbt`）。行動順はその時点の値でターン中固定する。
+/// 素早さは Lv50 の実数値 (`combatant_speed`) にランク (`effective_speed`)、
+/// 未消費のこだわりスカーフを掛け、まひならさらに 1/2 する。メガシンカは
+/// 交代のあと、いかくとこの値を読む前に確定する（`double_mega.mbt`）。
+/// 行動順はその時点の値でターン中固定する。
 /// 同優先度かつ同素早さは、シングルが 2 者の両順序を 0.5 ずつ平均するのと同じく、
 /// その同速グループの全順列を等確率で平均する。
 /// 値は状態ではなく終端値の平均。
@@ -26,7 +27,7 @@
 ///
 /// 終端はシングルの turn_limit 終端と同じ式。片方の 4 体が全員ひんしなら ±1。
 /// そうでなければ `(my_ratio - opp_ratio) / 2` を [-1, 1] に収める。分母は
-/// `pokemon.hp`。この経路は 1 ターンでその終端を返す。`eval_turn` の終端関数は
+/// `combatant_max_hp`。この経路は 1 ターンでその終端を返す。`eval_turn` の終端関数は
 /// ここへ HP 比を渡す。`double_rollout` は同じ解決のあと、その状態から
 /// ロールアウトした値を渡す。終端関数は HP を書き換えない。
 ///
@@ -54,12 +55,20 @@
 /// こんらん・メロメロ・あくびは `double_volatile.mbt`。
 /// 天候とフィールドは `double_board.mbt`。起点が先発にも控えにも無い入力は
 /// `board_live = 0` で、ダメージ・素早さ・状態・ターン終了の追加判定に入らない。
+/// バインドは `double_bind.mbt`。技が無い入力は `bind_live = 0`。
+/// こうそくスピンとキラースピンは命中で自分のバインドも外す。やどりぎのタネは無い。
+/// 残り HP 比例の威力は `hp_live = 0` のとき威力を書き換えない。
+/// 本文に百分率がある能力変化は `stat_live`。無い入力は枝を分けない。
+/// テクスチャーは `type_live`。テクスチャー２は最後の技タイプが無いので入れない。
+/// よびみずの引きつけは `drain_live`。ひらいしんと同じ経路。無い入力は判定しない。
+/// もらいび状態は `flash_live`。無い入力は判定しない。引き寄せも特攻上昇も無い。
 /// 入れないもの: ばけのかわ、
-/// 命中・回避ランク、確率つきの能力変化（DB に chance が無い）、
-/// てんのめぐみ（tokusei に無い）、接触特性、よびみず（シャリタツの特性。引きつけは未接続）、
+/// 命中・回避ランク、
+/// てんのめぐみ（tokusei に無い）、接触特性、
 /// 最大 HP 反動、
 /// わるあがきの反動、やどりぎのタネ、いたみわけ、ねがいごと。
-/// キングシールドの攻撃低下、トーチカのどく、ゴーストダイブの溜めは入れない。
+/// キングシールドの攻撃低下、トーチカのどく、2 ターン技の溜め（ゴーストダイブも含めて
+/// 溜めずにそのターンに撃つ）、壁、ほろびのうたは入れない。
 /// L2 ディスクには書かない。
 
 ///|
@@ -115,6 +124,20 @@ priv struct DoubleFieldHp {
   mut weather_turns : Int
   mut field : @model.Field
   mut field_turns : Int
+  herb_live : Int
+  bind_live : Int
+  drain_live : Int
+  flash_live : Int
+  mut flash : Int
+  mut bind : Int
+  mut bind_src : Int
+  hp_live : Int
+  stat_live : Int
+  type_live : Int
+  mut type_lock : Int
+  // 急所の揮発ブースト（場のスロット 0..3、ランクと同じ添字）。きあいだめ = 2、
+  // ドラゴンエール = 1 か 2（隣接の味方が受け手）。交代で出ていく側は 0 に戻す。
+  crit : Array[Int]
 }
 
 ///|
@@ -172,6 +195,11 @@ priv struct DoubleMeanKey {
   mv_pri : Int
   atk_stage : Int
   atk_burn : Int
+  // もらいび状態。0 は未発動。発動中の炎技と未発動を同じ平均に載せない。
+  atk_flash : Int
+  // 急所キー (critical.mbt)。-1 は急所なし。急所を混ぜた平均と混ぜない平均を
+  // 同じキーに載せない。
+  crit : Int
 } derive(Eq, Hash)
 
 ///|
@@ -232,6 +260,7 @@ fn copy_field(s : DoubleFieldHp) -> DoubleFieldHp {
     sw_stall: copy_hp_row(s.sw_stall),
     sw_held: copy_hp_row(s.sw_held),
     ranks: copy_hp_row(s.ranks),
+    crit: copy_hp_row(s.crit),
     entered: copy_hp_row(s.entered),
     follow: copy_hp_row(s.follow),
     rage: copy_hp_row(s.rage),
@@ -256,6 +285,17 @@ fn copy_field(s : DoubleFieldHp) -> DoubleFieldHp {
     weather_turns: s.weather_turns,
     field: s.field,
     field_turns: s.field_turns,
+    herb_live: s.herb_live,
+    bind_live: s.bind_live,
+    drain_live: s.drain_live,
+    flash_live: s.flash_live,
+    flash: s.flash,
+    bind: s.bind,
+    bind_src: s.bind_src,
+    hp_live: s.hp_live,
+    stat_live: s.stat_live,
+    type_live: s.type_live,
+    type_lock: s.type_lock,
   }
 }
 
@@ -374,7 +414,7 @@ fn side_ratio(hps : Array[Int], squad : Array[Combatant]) -> Double {
   }
   let mut total = 0.0
   for i in 0..<n {
-    let max_hp = squad[i].pokemon.hp
+    let max_hp = combatant_max_hp(squad[i])
     if max_hp > 0 {
       let cur = if hps[i] > 0 { hps[i] } else { 0 }
       total = total + cur.to_double() / max_hp.to_double()
@@ -407,6 +447,20 @@ fn double_terminal(
 }
 
 ///|
+fn int_row_key(row : Array[Int]?) -> String {
+  match row {
+    Some(arr) => {
+      let mut out = ""
+      for v in arr {
+        out = out + v.to_string() + "."
+      }
+      out
+    }
+    None => ""
+  }
+}
+
+///|
 fn mon_cache_key(c : Combatant, targets : Array[Int]) -> String {
   let sys = match c.stat_system {
     @model.Champions => "C"
@@ -416,14 +470,11 @@ fn mon_cache_key(c : Combatant, targets : Array[Int]) -> String {
     Some(n) => n.name_ja
     None => ""
   }
-  let mut stats = ""
-  match c.actual_stats {
-    Some(arr) =>
-      for i in 0..<arr.length() {
-        stats = stats + arr[i].to_string() + "."
-      }
-    None => ()
-  }
+  let stats = int_row_key(c.actual_stats) +
+    "/" +
+    int_row_key(c.stat_points) +
+    "/" +
+    int_row_key(c.ivs)
   let mut s = c.pokemon.name_ja +
     "," +
     c.pokemon.type1 +
@@ -544,6 +595,8 @@ fn mean_cache_key(
   mv : @model.Move,
   stage : Int,
   atk_burn : Int,
+  atk_flash : Int,
+  crit : Int,
 ) -> DoubleMeanKey {
   let ap = atk.pokemon
   let dp = def.pokemon
@@ -598,6 +651,8 @@ fn mean_cache_key(
     mv_pri: mv.priority,
     atk_stage: stage,
     atk_burn,
+    atk_flash,
+    crit,
   }
 }
 
@@ -614,6 +669,7 @@ fn double_hit_parts(
   atk_burn : Bool,
   weather? : @model.Weather = @model.Weather::None,
   field? : @model.Field = @model.Field::None,
+  crit? : Int = -1,
 ) -> DoubleCachedHit {
   if mv.category == @model.Status || mv.power <= 0 {
     return { dmg: 0, status_p: 0.0, flinch_p: 0.0, confusion_p: 0.0 }
@@ -626,7 +682,17 @@ fn double_hit_parts(
   if r.is_immune {
     return { dmg: 0, status_p: 0.0, flinch_p: 0.0, confusion_p: 0.0 }
   }
-  let mean = weighted_mean_floor(outcomes_from_calc_result(r, mv.category, false))
+  // 急所: シングルの `compute_damage_variants` と同じ混合 (ヒットごと・variant ごと)。
+  // 急所なし (`crit = -1`、`PKDX_NO_CRIT=1`) は従来の式のまま。確率は急所に
+  // 依らないので p 系は `r` (急所なし) から読む。
+  let p = crit_probability(crit)
+  let outcomes = if p <= 0.0 {
+    outcomes_from_calc_result(r, mv.category, false)
+  } else {
+    let r_c = @damage.calc_damage({ ..input, critical: true })
+    crit_mixed_outcomes(r, r_c, p, mv.category, false, false)
+  }
+  let mean = weighted_mean_floor(outcomes)
   let chance = match mv.status_effect {
     Some((_, c)) => c
     None => 0
@@ -673,12 +739,16 @@ fn cached_hit(
   mv : @model.Move,
   stage : Int,
   atk_burn : Bool,
+  atk_flash? : Int = 0,
+  crit? : Int = -1,
 ) -> DoubleCachedHit {
-  let key = mean_cache_key(atk, def, mv, stage, burn_bit(atk_burn))
+  let key = mean_cache_key(
+    atk, def, mv, stage, burn_bit(atk_burn), atk_flash, crit,
+  )
   match cache.dmg.get(key) {
     Some(v) => v
     None => {
-      let v = double_hit_parts(atk, def, mv, stage, atk_burn)
+      let v = double_hit_parts(atk, def, mv, stage, atk_burn, crit~)
       cache.dmg[key] = v
       v
     }
@@ -693,8 +763,10 @@ fn cached_move_mean(
   mv : @model.Move,
   stage? : Int = 0,
   atk_burn? : Bool = false,
+  atk_flash? : Int = 0,
+  crit? : Int = -1,
 ) -> Int {
-  cached_hit(cache, atk, def, mv, stage, atk_burn).dmg
+  cached_hit(cache, atk, def, mv, stage, atk_burn, atk_flash~, crit~).dmg
 }
 
 ///|
@@ -711,6 +783,7 @@ fn cached_secondary_p(
 
 ///|
 /// `board_live = 0` のときは既存キャッシュだけを見る。
+/// `flash_live = 0` のときは攻撃側を書き換えず、キャッシュの炎ビットも 0。
 fn parts_for(
   cache : DoubleEvalCache,
   state : DoubleFieldHp,
@@ -719,12 +792,16 @@ fn parts_for(
   mv : @model.Move,
   stage : Int,
   atk_burn : Bool,
+  atk_slot? : Int = -1,
+  crit? : Int = -1,
 ) -> DoubleCachedHit {
+  let (atk2, bit) = flash_calc_attacker(state, atk, mv, atk_slot)
   if state.board_live == 0 {
-    cached_hit(cache, atk, def, mv, stage, atk_burn)
+    cached_hit(cache, atk2, def, mv, stage, atk_burn, atk_flash=bit, crit~)
   } else {
     board_cached_hit(
-      cache, atk, def, mv, stage, atk_burn, state.weather, state.field,
+      cache, atk2, def, mv, stage, atk_burn, state.weather, state.field,
+      atk_flash=bit, crit~,
     )
   }
 }
@@ -745,13 +822,14 @@ fn squad_mon(
 
 ///|
 fn double_actor_speed_at(c : Combatant, spe_rank : Int) -> Int {
-  let staged = effective_speed(c.pokemon.spe, spe_rank)
+  let staged = effective_speed(combatant_speed(c), spe_rank)
   speed_after_choice_scarf(staged, c.item, false)
 }
 
 ///|
 fn double_actor_priority(c : Combatant, mv : @model.Move) -> Int {
-  effective_priority(c.ability, mv, c.pokemon.hp, c.pokemon.hp)
+  let max_hp = combatant_max_hp(c)
+  effective_priority(c.ability, mv, max_hp, max_hp)
 }
 
 ///|
@@ -857,26 +935,48 @@ fn apply_hit(
   if actor.move_idx < 0 || actor.move_idx >= atk.moves.length() {
     return
   }
-  let mv = atk.moves[actor.move_idx]
+  let mv0 = atk.moves[actor.move_idx]
   let origin = live_slot(s, actor)
+  let mv = if s.hp_live == 0 && s.stat_live == 0 {
+    mv0
+  } else {
+    payoff_scaled_move(
+      mv0,
+      atk,
+      defender_of(s, target, my, opp),
+      hp_at(s, origin),
+      hp_at(s, target),
+      s.hp_live,
+      s.stat_live,
+    )
+  }
   let boosted = if hand_boosted(s, origin) {
     helping_hand_move(mv)
   } else {
     mv
   }
-  let def = defender_for_electric_break(
-    atk, defender_of(s, target, my, opp), boosted,
+  let def = defender_for_flash_break(
+    s,
+    atk,
+    defender_for_draw_break(
+      atk, defender_of(s, target, my, opp), boosted, s.drain_live,
+    ),
+    boosted,
   )
   let stage = stage_for_move(boosted, read_ranks(s, slot_index(origin)))
   let burned = is_burned(status_at(s, origin))
+  let atk_slot = slot_index(origin)
+  let crit = double_attack_crit(s, atk_slot, atk, def, boosted, slot_index(target))
   match double_guard_hit(s, actor, target, mv, atk.ability) {
     GuardThrough => {
-      let dmg = parts_for(cache, s, atk, def, boosted, stage, burned).dmg
+      let dmg = parts_for(
+        cache, s, atk, def, boosted, stage, burned, atk_slot~, crit~,
+      ).dmg
       inflict(s, target, dmg)
     }
     GuardQuarter => {
       let dmg = @damage.round5(
-        parts_for(cache, s, atk, def, boosted, stage, burned).dmg,
+        parts_for(cache, s, atk, def, boosted, stage, burned, atk_slot~, crit~).dmg,
         1024,
       )
       inflict(s, target, dmg)
@@ -974,7 +1074,11 @@ fn land_and_continue(
     _ => ()
   }
   if rod_nullifies(state, actor, target, my, opp) {
-    raise_rod_spa(state, target)
+    raise_rod_spa(state, target, my, opp)
+    return next(state, dealt, landed)
+  }
+  if flash_nullifies(state, actor, target, my, opp) {
+    light_flash(state, target)
     return next(state, dealt, landed)
   }
   on_hazard_connect(state, actor, target, mv, my, opp)
@@ -1004,7 +1108,9 @@ fn land_and_continue(
   let stage = stage_for_move(boosted, read_ranks(state, slot_index(origin)))
   let burned = is_burned(status_at(state, origin))
   let secondary_p = if mv.power > 0 {
-    parts_for(cache, state, atk, def, boosted, stage, burned).status_p
+    parts_for(
+      cache, state, atk, def, boosted, stage, burned, atk_slot=slot_index(origin),
+    ).status_p
   } else {
     1.0
   }
@@ -1022,12 +1128,22 @@ fn land_and_continue(
     field=state.field,
   )
   let finish_hit = fn(s : DoubleFieldHp) -> Double {
-    if s.vol_live == 0 {
-      next(s, dealt2, true)
+    let go_vol = fn(t : DoubleFieldHp) -> Double {
+      if t.vol_live == 0 {
+        next(t, dealt2, true)
+      } else {
+        branch_double_volatiles(
+          t, actors, actor_idx, target, mv, atk, def, lost, my, opp,
+          branch_secondary, cache, fn(u) { next(u, dealt2, true) },
+        )
+      }
+    }
+    if s.bind_live == 0 && s.stat_live == 0 {
+      go_vol(s)
     } else {
-      branch_double_volatiles(
-        s, actors, actor_idx, target, mv, atk, def, lost, my, opp,
-        branch_secondary, cache, fn(t) { next(t, dealt2, true) },
+      branch_bind_stat(
+        s, actors[actor_idx], target, mv, atk, def, lost, my, opp,
+        branch_secondary, go_vol,
       )
     }
   }
@@ -1079,7 +1195,8 @@ fn resolve_one_hit(
     100
   }
   let target = pending[hit_idx]
-  let p = if rod_nullifies(state, actor, target, my, opp) {
+  let p = if rod_nullifies(state, actor, target, my, opp) ||
+    flash_nullifies(state, actor, target, my, opp) {
     1.0
   } else {
     hit_probability(acc)
@@ -1145,6 +1262,18 @@ fn eval_actor_move(
         return turn_after(
           cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
         )
+      } else if crit_enabled() && is_focus_energy_move(mv.name) {
+        // きあいだめ: 使用者スロットの急所ランク +2 (揮発)。失敗しない。
+        mark_double_focus_energy(state, origin)
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
+      } else if crit_enabled() && is_dragon_cheer_move(mv.name) {
+        // ドラゴンエール: 隣接の味方 (`chosen`) に +1 / 受け手が Dragon なら +2。
+        mark_double_dragon_cheer(state, actor, my, opp)
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
       } else if is_wide_guard(mv.name) {
         mark_wide_guard(state, origin)
         return turn_after(
@@ -1190,6 +1319,11 @@ fn eval_actor_move(
           cache, state, actors, actor_idx, my, opp, finish, branch_secondary, mv,
           fn(s) { commit_court_change(s) },
         )
+      } else if state.type_live != 0 && mv.name == "テクスチャー" {
+        apply_double_conversion(state, actor, my, opp)
+        return turn_after(
+          cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
+        )
       } else if state.board_live != 0 && move_sets_board(mv) {
         return eval_accurate_side(
           cache, state, actors, actor_idx, my, opp, finish, branch_secondary, mv,
@@ -1200,7 +1334,7 @@ fn eval_actor_move(
   }
   match move_of_actor(actor, my, opp) {
     Some(mv) =>
-      if mv.self_ko && damp_blocks(state, my, opp) {
+      if damp_stops_move(mv, state, my, opp) {
         return turn_after(
           cache, state, actors, actor_idx + 1, my, opp, finish, branch_secondary,
         )
@@ -1539,12 +1673,13 @@ fn fresh_field(my : Array[Combatant], opp : Array[Combatant]) -> DoubleFieldHp {
   let my_hp = Array::make(my.length(), 0)
   let opp_hp = Array::make(opp.length(), 0)
   for i in 0..<my.length() {
-    my_hp[i] = my[i].pokemon.hp
+    my_hp[i] = combatant_max_hp(my[i])
   }
   for i in 0..<opp.length() {
-    opp_hp[i] = opp[i].pokemon.hp
+    opp_hp[i] = combatant_max_hp(opp[i])
   }
   let (effect_live, fresh_live) = roster_effect_flags(my, opp)
+  let v130 = roster_v130_flags(my, opp)
   let s = {
     pos: [0, 1, 0, 1],
     my_hp,
@@ -1561,6 +1696,7 @@ fn fresh_field(my : Array[Combatant], opp : Array[Combatant]) -> DoubleFieldHp {
     sw_stall: guard_zeros(4),
     sw_held: guard_zeros(4),
     ranks: guard_zeros(20),
+    crit: guard_zeros(4),
     entered: guard_zeros(4),
     follow: Array::make(2, -1),
     rage: Array::make(2, -1),
@@ -1585,6 +1721,17 @@ fn fresh_field(my : Array[Combatant], opp : Array[Combatant]) -> DoubleFieldHp {
     weather_turns: 0,
     field: @model.Field::None,
     field_turns: 0,
+    herb_live: roster_stat_herb_live(my, opp),
+    bind_live: v130.bind,
+    drain_live: roster_drain_live(my, opp),
+    flash_live: roster_flash_live(my, opp),
+    flash: 0,
+    bind: 0,
+    bind_src: 0,
+    hp_live: v130.hp,
+    stat_live: v130.stat,
+    type_live: v130.ty,
+    type_lock: 0,
   }
   for i in 0..<4 {
     s.entered[i] = 1
@@ -1845,7 +1992,10 @@ fn project_matrix(
 }
 
 ///|
-/// 厳密に支配される純戦略を落とす。零和の値は変わらない。
+/// 弱く支配される純戦略を行と列の両方から繰り返し落とす。弱く支配されるとは、
+/// その側から見て他の 1 本に全成分で劣るか等しく、1 成分以上で真に劣ること。
+/// 零和の値は変わらないが、落とした戦略を使う均衡は失われうるので、戻り値は
+/// 値の計算（`nash_value_of`）にだけ使う。
 fn eliminate_dominated(data : Array[Array[Double]]) -> Array[Array[Double]] {
   let mut cur = data
   let mut changed = true

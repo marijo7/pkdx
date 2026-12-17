@@ -50,8 +50,10 @@
 /// ひるみと能力ランク変化は `double_effect.mbt`。抽選は `sample_hit`。
 /// こんらん・メロメロ・あくびは `double_volatile.mbt`。持続は 2..5 を一様に引く。
 /// 天候とフィールドは `double_board.mbt`。起点が無い入力は `eval_turn` と同じ経路。
-/// 入れないもの: よびみず（シャリタツの特性。引きつけは未接続）、
-/// 命中・回避ランク、確率つきの能力変化（DB に chance が無い）、
+/// バインド・HP 比例威力・確率つき能力変化・テクスチャー・よびみずは
+/// 対応フラグが 0 のとき抽選にも名前比較にも入らない。
+/// 入れないもの:
+/// 命中・回避ランク、
 /// てんのめぐみ（tokusei に無い）、接触特性、
 /// 最大 HP 反動、わるあがきの反動、やどりぎのタネ、いたみわけ、ねがいごと。
 
@@ -244,18 +246,30 @@ fn slot_score(
     return 0.0
   }
   let def = defender_of(state, slot, my, opp)
-  let max_hp = def.pokemon.hp
+  let max_hp = combatant_max_hp(def)
   if max_hp <= 0 {
     return 0.0
   }
+  let mv_hit = if state.hp_live == 0 && state.stat_live == 0 {
+    mv
+  } else {
+    payoff_scaled_move(
+      mv, atk, def, hp_at(state, actor), hp_at(state, slot), state.hp_live, state.stat_live,
+    )
+  }
+  let dfn = defender_for_flash_break(state, atk, def, mv_hit)
   let dmg = parts_for(
     cache,
     state,
     atk,
-    def,
-    mv,
+    dfn,
+    mv_hit,
     stage_for_move(mv, read_ranks(state, slot_index(actor))),
     false,
+    atk_slot=slot_index(actor),
+    crit=double_attack_crit(
+      state, slot_index(actor), atk, dfn, mv_hit, slot_index(slot),
+    ),
   ).dmg
   let ratio = dmg.to_double() / max_hp.to_double()
   if foe_of(actor, slot) {
@@ -415,8 +429,12 @@ fn pick_slot_action(
 ) -> (@doubles.DoubleAction?, Bool) {
   let mine = targets_of(all_targets, squad)
   let can_mega = allow_mega && slot_mega_available(state, slot, my, opp)
-  let actions = legal_slot_actions(
-    mon, mine, slot, field_of(state), bench, can_mega~,
+  let actions = without_bound_switch(
+    state,
+    slot,
+    legal_slot_actions(mon, mine, slot, field_of(state), bench, can_mega~),
+    my,
+    opp,
   )
   let n = actions.length()
   if n == 0 {
@@ -803,7 +821,11 @@ fn rollout_land(
     _ => ()
   }
   if rod_nullifies(state, actor, target, my, opp) {
-    raise_rod_spa(state, target)
+    raise_rod_spa(state, target, my, opp)
+    return (0, false)
+  }
+  if flash_nullifies(state, actor, target, my, opp) {
+    light_flash(state, target)
     return (0, false)
   }
   on_hazard_connect(state, actor, target, mv, my, opp)
@@ -833,7 +855,9 @@ fn rollout_land(
   let stage = stage_for_move(boosted, read_ranks(state, slot_index(origin)))
   let burned = is_burned(status_at(state, origin))
   let secondary_p = if mv.power > 0 {
-    parts_for(cache, state, atk, def, boosted, stage, burned).status_p
+    parts_for(
+      cache, state, atk, def, boosted, stage, burned, atk_slot=slot_index(origin),
+    ).status_p
   } else {
     1.0
   }
@@ -861,6 +885,7 @@ fn rollout_land(
       state, actor, target, mv, atk, def, lost, rng, my, opp, cache,
     )
   }
+  sample_bind_stat(state, actor, target, mv, atk, def, lost, rng, my, opp)
   (lost, true)
 }
 
@@ -912,6 +937,14 @@ fn resolve_actor_sampled(
           mark_helping_hand(state, actor)
         }
         return
+      } else if crit_enabled() && is_focus_energy_move(mv.name) {
+        // きあいだめ (急所 +2、揮発)。DP の `eval_actor_move` と同じ付与。
+        mark_double_focus_energy(state, live_slot(state, actor))
+        return
+      } else if crit_enabled() && is_dragon_cheer_move(mv.name) {
+        // ドラゴンエール (隣接の味方に +1 / Dragon なら +2)。DP と同じ付与。
+        mark_double_dragon_cheer(state, actor, my, opp)
+        return
       } else if is_wide_guard(mv.name) {
         mark_wide_guard(state, live_slot(state, actor))
         return
@@ -961,6 +994,9 @@ fn resolve_actor_sampled(
       } else if state.hazard_live != 0 && mv.name == "コートチェンジ" {
         sample_accurate_side(state, rng, mv, fn(s) { commit_court_change(s) })
         return
+      } else if state.type_live != 0 && mv.name == "テクスチャー" {
+        apply_double_conversion(state, actor, my, opp)
+        return
       } else if state.board_live != 0 && move_sets_board(mv) {
         sample_accurate_side(state, rng, mv, fn(s) { commit_board_move(s, mv) })
         return
@@ -969,7 +1005,7 @@ fn resolve_actor_sampled(
   }
   match move_of_actor(actor, my, opp) {
     Some(mv) =>
-      if mv.self_ko && damp_blocks(state, my, opp) {
+      if damp_stops_move(mv, state, my, opp) {
         return
       }
     None => ()
@@ -987,7 +1023,8 @@ fn resolve_actor_sampled(
     Miss => ()
     All(slots) =>
       for slot in slots {
-        let p_hit = if rod_nullifies(state, actor, slot, my, opp) {
+        let p_hit = if rod_nullifies(state, actor, slot, my, opp) ||
+          flash_nullifies(state, actor, slot, my, opp) {
           1.0
         } else {
           p
@@ -1006,7 +1043,8 @@ fn resolve_actor_sampled(
       let n = cands.length()
       if n > 0 {
         let slot = cands[rng.int(limit=n)]
-        let p_hit = if rod_nullifies(state, actor, slot, my, opp) {
+        let p_hit = if rod_nullifies(state, actor, slot, my, opp) ||
+          flash_nullifies(state, actor, slot, my, opp) {
           1.0
         } else {
           p
