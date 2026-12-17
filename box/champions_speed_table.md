@@ -1,4 +1,4 @@
-# Champions 素早さ表（スピードティア / champions.db・M-D）
+# レギュレーション M-D 素早さ一覧表
 
 > データ出自: champout v1.3.0 (55b49cd) / 全428エントリ。pkdxリポジトリの正式regulation定義は現状 `M-C` のため、`M-D` ラベルは非公式（最新プール反映）です。
 
